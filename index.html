@@ -63,7 +63,6 @@ const views = [
   ["albums", "Albums", "#e58c7c", "Your albums, grouped by artist."],
   ["genres", "Genres", "#e9d45c", "One tile for every genre you own."]];
 const $ = id => document.getElementById(id);
-const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
 let now = 0, timer;
 function show(i) {
   now = i;
@@ -82,7 +81,7 @@ views.forEach(([file, name], i) => {
   b.onclick = () => { clearInterval(timer); show(i); };
   $("tabs").append(b);
 });
-if (!calm) timer = setInterval(() => show((now + 1) % views.length), 4500);
+timer = setInterval(() => show((now + 1) % views.length), 4500);
 
 // spectrum bars that rise where the mouse is
 const eq = $("eq"), g = eq.getContext("2d");
@@ -98,7 +97,7 @@ function draw(t) {
     const bar = Math.max(3, Math.min(1, v) * h);
     g.fillRect(i * w / 64, h - bar, w / 64 - 3, bar);
   }
-  if (!calm) requestAnimationFrame(draw);
+  requestAnimationFrame(draw);
 }
 requestAnimationFrame(draw);
 
