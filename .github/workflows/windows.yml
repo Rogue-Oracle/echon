@@ -1,0 +1,61 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit tests (core + audio)
+        run: cargo test -p echon-core -p echon-audio --no-default-features
+
+      # First try the full build with WASAPI exclusive (bit-perfect) mode.
+      - name: Build with exclusive mode
+        id: full
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo build --release -p echon-app 2>&1 | tee build-full.log
+
+      # If that did not compile, still produce a working exe without exclusive mode.
+      - name: Build fallback (no exclusive mode)
+        if: steps.full.outcome == 'failure'
+        run: |
+          set -o pipefail
+          cargo build --release -p echon-app --no-default-features --features custom-protocol 2>&1 | tee build-fallback.log
+
+      - name: Record which build this is
+        run: |
+          if [ "${{ steps.full.outcome }}" = "success" ]; then
+            echo "Exclusive mode: INCLUDED" > BUILD_INFO.txt
+          else
+            echo "Exclusive mode: NOT INCLUDED (full build failed; send build-full.log to Claude)" > BUILD_INFO.txt
+          fi
+          cat BUILD_INFO.txt
+          cp target/release/echon.exe echon.exe
+          if [ -f target/release/WebView2Loader.dll ]; then cp target/release/WebView2Loader.dll WebView2Loader.dll; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: echon-windows
+          path: |
+            echon.exe
+            WebView2Loader.dll
+            BUILD_INFO.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: build-*.log
+          if-no-files-found: ignore

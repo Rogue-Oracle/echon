@@ -1,0 +1,47 @@
+{
+  "productName": "Echon",
+  "version": "1.2.2",
+  "identifier": "app.echon.player",
+  "build": {
+    "frontendDist": "./ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Echon",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 600
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "licenseFile": "../../LICENSE",
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNERkRBNkEyMTMyMzk3ODEKUldTQmx5TVRvcWI5UGZkcklXSFB2NmZkdVpVaUtKYUwxRFRjQ09LOFVKZTBRM2dmVWFvWTBSSUQK",
+      "endpoints": [
+        "https://github.com/Rogue-Oracle/echon/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

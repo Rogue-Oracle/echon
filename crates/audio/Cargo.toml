@@ -1,0 +1,30 @@
+[package]
+name = "echon-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["exclusive"]
+# WASAPI exclusive mode (bit-perfect output). Windows only; ignored elsewhere.
+exclusive = ["dep:windows"]
+
+[dependencies]
+anyhow = "1"
+cpal = "0.15"
+ringbuf = "0.4"
+rubato = "0.15"
+symphonia = { version = "0.5", features = ["flac", "mp3", "wav", "pcm"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.58.0", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
