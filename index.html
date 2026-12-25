@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Echon: local hi-res music player for Windows</title>
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+@property --c { syntax: "<color>"; inherits: true; initial-value: #ff6257; }
+:root { --c: #ff6257; color-scheme: dark; transition: --c .8s; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 1.05rem/1.6 Outfit, "Segoe UI", sans-serif; color: #f6f2f4; text-align: center;
+  background: radial-gradient(90% 700px at 50% 0, color-mix(in srgb, var(--c) 38%, transparent), transparent) #100c10; }
+main { max-width: 1100px; margin: auto; padding: 0 20px; }
+h1 { font-size: clamp(5rem, 20vw, 13rem); font-weight: 800; line-height: 1; margin: 48px 0 0; letter-spacing: -.04em; }
+h2 { font-size: 2rem; margin: 96px 0 16px; }
+p { max-width: 36em; margin: 12px auto; color: #cfc6cc; }
+canvas { display: block; width: 100%; height: 110px; margin: 0 0 24px; }
+a { color: var(--c); }
+.btn { display: inline-block; padding: 15px 36px; border-radius: 50px; background: var(--c); color: #140a0c; font-weight: 600; text-decoration: none; transition: transform .2s; }
+.btn:hover { transform: scale(1.05); }
+nav { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 40px 0 16px; }
+button { font: inherit; color: inherit; background: #ffffff10; border: 1px solid #ffffff20; border-radius: 50px; padding: 6px 18px; cursor: pointer; }
+button[aria-pressed=true] { background: var(--c); color: #140a0c; border-color: var(--c); }
+#shot { width: 100%; aspect-ratio: 1600/1009; border-radius: 14px; box-shadow: 0 30px 90px color-mix(in srgb, var(--c) 35%, transparent); transition: opacity .3s; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 32px; text-align: left; }
+.facts div { border-top: 3px solid var(--c); padding-top: 12px; }
+.facts p { margin: 0; }
+footer { margin: 96px 0 32px; color: #a99fa6; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Echon</h1>
+  <canvas id="eq" aria-hidden="true"></canvas>
+  <p>Your own music, in full quality. A hi-res player for Windows that takes its colours from what’s playing.</p>
+  <p><a class="btn dl" href="https://github.com/Rogue-Oracle/echon/releases/latest">Download for Windows</a></p>
+  <p id="ver">Free and open source</p>
+
+  <nav id="tabs" aria-label="Screenshots"></nav>
+  <img id="shot" src="shots/player.jpg" alt="Echon full-screen player">
+  <p id="cap">Full-screen player with VU meters and a spectrum analyser.</p>
+
+  <h2>Made for a music folder</h2>
+  <div class="facts">
+    <div><h3>Sound</h3><p>FLAC, WAV and MP3, with exclusive mode for bit-perfect playback on supported devices.</p></div>
+    <div><h3>Library</h3><p>Artist pages, synced lyrics, album art, playlists, automatic mixes and a language filter.</p></div>
+    <div><h3>Your files</h3><p>Echon never changes them. Fixes and downloaded art are kept in its own database.</p></div>
+  </div>
+
+  <h2>Get Echon</h2>
+  <p>Run the installer, then add your music folder in Settings. Echon asks you when an update is ready.</p>
+  <p><a class="btn dl" href="https://github.com/Rogue-Oracle/echon/releases/latest">Download for Windows</a></p>
+  <p>Windows may warn about an unknown publisher because the app isn’t code-signed. Click More info, then Run anyway.</p>
+  <footer><a href="https://github.com/Rogue-Oracle/echon">Source code</a>, licensed under GPL-3.0</footer>
+</main>
+<script>
+const views = [
+  ["player", "Player", "#ff6257", "Full-screen player with VU meters and a spectrum analyser."],
+  ["home", "Home", "#e8837d", "Mixes made from your own library."],
+  ["artists", "Artists", "#f2cc55", "Every artist with a photo, filtered by language."],
+  ["artist", "Artist page", "#8f8fe0", "A short bio and facts beside your songs."],
+  ["albums", "Albums", "#e58c7c", "Your albums, grouped by artist."],
+  ["genres", "Genres", "#e9d45c", "One tile for every genre you own."]];
+const $ = id => document.getElementById(id);
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let now = 0, timer;
+function show(i) {
+  now = i;
+  const [file, name, colour, text] = views[i];
+  $("shot").style.opacity = 0;
+  setTimeout(() => { $("shot").src = "shots/" + file + ".jpg"; $("shot").alt = "Echon " + name; $("shot").style.opacity = 1; }, 250);
+  $("cap").textContent = text;
+  document.documentElement.style.setProperty("--c", colour);
+  [...$("tabs").children].forEach((b, n) => b.setAttribute("aria-pressed", n === i));
+}
+views.forEach(([file, name], i) => {
+  new Image().src = "shots/" + file + ".jpg";
+  const b = document.createElement("button");
+  b.textContent = name;
+  b.setAttribute("aria-pressed", i === 0);
+  b.onclick = () => { clearInterval(timer); show(i); };
+  $("tabs").append(b);
+});
+if (!calm) timer = setInterval(() => show((now + 1) % views.length), 4500);
+
+// spectrum bars that rise where the mouse is
+const eq = $("eq"), g = eq.getContext("2d");
+let mouse = -1;
+eq.onpointermove = e => mouse = e.offsetX / eq.clientWidth;
+eq.onpointerleave = () => mouse = -1;
+function draw(t) {
+  const w = eq.width = eq.clientWidth, h = eq.height = eq.clientHeight;
+  g.fillStyle = getComputedStyle(eq).getPropertyValue("--c");
+  for (let i = 0; i < 64; i++) {
+    let v = .25 + .2 * Math.sin(t / 300 + i * .5) + .15 * Math.sin(t / 170 + i * 1.7);
+    if (mouse >= 0) v += .5 * Math.exp(-(((i / 64 - mouse) * 12) ** 2));
+    const bar = Math.max(3, Math.min(1, v) * h);
+    g.fillRect(i * w / 64, h - bar, w / 64 - 3, bar);
+  }
+  if (!calm) requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+// point the buttons at the newest installer
+fetch("https://api.github.com/repos/Rogue-Oracle/echon/releases/latest")
+  .then(r => r.json())
+  .then(release => {
+    const file = release.assets.find(a => a.name.endsWith("-setup.exe"));
+    if (!file) return;
+    document.querySelectorAll(".dl").forEach(a => a.href = file.browser_download_url);
+    $("ver").textContent = "Version " + release.tag_name.slice(1) + ", free and open source";
+  })
+  .catch(() => {});
+</script>
+</body>
+</html>
