@@ -1,6 +1,6 @@
 {
   "productName": "Echon",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "identifier": "app.echon.player",
   "build": {
     "frontendDist": "./ui"
@@ -31,7 +31,12 @@
       "icons/icon.ico"
     ],
     "licenseFile": "../../LICENSE",
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": true,
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico"
+      }
+    }
   },
   "plugins": {
     "updater": {
