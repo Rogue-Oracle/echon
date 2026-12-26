@@ -1,9 +1,10 @@
 //! Lyrics for the song that is playing.
 //!
-//! Order: a timed `.lrc` file next to the song, then the lyrics tag inside the song, then the
-//! lyrics Echon saved earlier from the internet, and only then a lookup on LRCLIB (free, no
-//! account, many timed lyrics). Found lyrics are kept in Echon's database, never in your music
-//! folders. A song the internet had nothing for is not asked about again for 30 days.
+//! Timed lyrics come first. Order: a timed `.lrc` file or timed tag, then timed lyrics saved
+//! earlier, then a timed lookup on LRCLIB (free, no account). Plain lyrics (from the song, or saved
+//! earlier) are shown only when no timed version can be had. Found lyrics are kept in Echon's
+//! database, never in your music folders. LRCLIB is not asked again for 30 days after it had
+//! nothing timed.
 
 use super::{err, AppState};
 use crate::coverfetch;
@@ -208,55 +209,67 @@ pub fn get_lyrics(state: State<'_, AppState>, track_id: i64, online: bool, force
     let Some(row) = row else { return Ok(empty("none", "This song is no longer in the library.")) };
 
     let local = lyrics::local(Path::new(&row.path));
-    if let Some(l) = &local {
-        if l.synced || !force_online {
-            return Ok(found(l, ""));
-        }
+    if let Some(l) = local.as_ref().filter(|l| l.synced) {
+        return Ok(found(l, ""));
     }
     let cached = {
         let conn = state.conn.lock().map_err(err)?;
         lyrics::cached(&conn, track_id).ok().flatten()
     };
-    if let Some(c) = &cached {
-        if c.synced || !force_online {
-            return Ok(found(c, ""));
-        }
+    if let Some(c) = cached.as_ref().filter(|c| c.synced) {
+        return Ok(found(c, ""));
     }
-    // only reached without lyrics, or with plain ones while timed ones were asked for
+    // nothing timed on this computer: the plain text is only the fallback
     let plain = local.or(cached);
     if !force_online {
         if !online {
-            return Ok(empty("none", "No lyrics in the song or next to it. Looking on the internet is switched off in Settings."));
+            return Ok(match &plain {
+                Some(p) => found(p, ""),
+                None => empty("none", "No lyrics in the song or next to it. Looking on the internet is switched off in Settings."),
+            });
         }
         let missed = {
             let conn = state.conn.lock().map_err(err)?;
             lyrics::missed_recently(&conn, track_id)
         };
         if missed {
-            return Ok(empty("none", "No lyrics were found for this song online. Echon looks again after 30 days."));
+            return Ok(match &plain {
+                Some(p) => found(p, ""),
+                None => empty("none", "No lyrics were found for this song online. Echon looks again after 30 days."),
+            });
         }
     }
 
     match lrclib(&row.artist, &row.title, &row.album, row.duration_ms) {
-        Ok(Some(h)) if h.instrumental => Ok(empty("instrumental", "")),
-        Ok(Some(h)) => {
-            {
-                let conn = state.conn.lock().map_err(err)?;
-                let _ = lyrics::save(&conn, track_id, "LRCLIB", h.synced, &h.text);
+        Ok(hit) => {
+            let conn = state.conn.lock().map_err(err)?;
+            if let Some(h) = &hit {
+                if h.synced {
+                    let _ = lyrics::save(&conn, track_id, "LRCLIB", true, &h.text);
+                    if let Some(l) = lyrics::from_text(&h.text, "LRCLIB") {
+                        return Ok(found(&l, ""));
+                    }
+                }
             }
-            match lyrics::from_text(&h.text, "LRCLIB") {
-                Some(l) => Ok(found(&l, "")),
-                None => Ok(empty("none", "The lyrics server sent an empty answer.")),
-            }
-        }
-        Ok(None) => {
-            if plain.is_none() {
-                let conn = state.conn.lock().map_err(err)?;
+            // no timed version: keep what is already here before anything new from the internet
+            if let Some(p) = &plain {
                 let _ = lyrics::save_miss(&conn, track_id);
+                return Ok(found(p, "No timed lyrics were found online."));
             }
-            match plain {
-                Some(p) => Ok(found(&p, "No timed lyrics were found online.")),
-                None => Ok(empty("none", "No lyrics found for this song, on this computer or online.")),
+            match hit {
+                Some(h) if h.instrumental => Ok(empty("instrumental", "")),
+                Some(h) => {
+                    let _ = lyrics::save(&conn, track_id, "LRCLIB", false, &h.text);
+                    let _ = lyrics::save_miss(&conn, track_id); // after save, which clears misses
+                    match lyrics::from_text(&h.text, "LRCLIB") {
+                        Some(l) => Ok(found(&l, "")),
+                        None => Ok(empty("none", "The lyrics server sent an empty answer.")),
+                    }
+                }
+                None => {
+                    let _ = lyrics::save_miss(&conn, track_id);
+                    Ok(empty("none", "No lyrics found for this song, on this computer or online."))
+                }
             }
         }
         Err(e) => match plain {

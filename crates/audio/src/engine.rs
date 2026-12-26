@@ -292,7 +292,12 @@ impl Engine {
                     *self.queue.lock().unwrap() = q;
                     self.paused = false;
                     self.announced = None;
-                    self.start_at(i, 0)
+                    let started = self.start_at(i, 0);
+                    if started.is_ok() {
+                        // a new song ends a pause: unpause a reused output and tell the screen
+                        self.set_paused(false);
+                    }
+                    started
                 }
             }
             Cmd::QueueInsert { after_uid, item } => {
