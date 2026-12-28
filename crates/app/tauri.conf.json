@@ -1,6 +1,6 @@
 {
   "productName": "Echon",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "identifier": "app.echon.player",
   "build": {
     "frontendDist": "./ui"
