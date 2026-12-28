@@ -40,7 +40,7 @@ struct AppState {
     player: Player,
     scanning: AtomicBool,
     art_busy: AtomicBool,
-    art_cancel: AtomicBool,
+    art_cancel: std::sync::Arc<AtomicBool>,
     tempo_busy: AtomicBool,
     tempo_cancel: AtomicBool,
 }
@@ -290,22 +290,12 @@ async fn retry_art(
     let covers = state.covers_dir.clone();
     let sa = search_artist.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| artist.clone());
     let sb = search_album.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| album.clone());
-    let cache = state.cache_dir.clone();
-    let ids: Vec<i64> = {
-        let conn = state.conn.lock().map_err(err)?;
-        library::album_entry_tracks(&conn, &dir, &album).map_err(err)?.iter().map(|t| t.id).collect()
-    };
     let msg = tauri::async_runtime::spawn_blocking(move || {
         coverfetch::retry_one(&db_path, &covers, &dir, &album, &artist, &sa, &sb)
     })
     .await
     .map_err(err)?
     .map_err(err)?;
-    for id in ids {
-        for size in [260u32, 300, 700] {
-            let _ = std::fs::remove_file(cache.join(format!("thumb_{id}_{size}.jpg")));
-        }
-    }
     Ok(msg)
 }
 
@@ -327,17 +317,8 @@ async fn set_album_art(
     .map_err(err)?;
     let Some(file) = picked else { return Ok(false) };
     let bytes = std::fs::read(&file).map_err(err)?;
-    let tracks = {
-        let conn = state.conn.lock().map_err(err)?;
-        coverfetch::store_manual(&conn, &state.covers_dir, &dir, &album, &artist, bytes).map_err(err)?;
-        library::album_entry_tracks(&conn, &dir, &album).map_err(err)?
-    };
-    // forget old small pictures of this album so the new one shows up
-    for t in tracks {
-        for size in [260u32, 300, 700] {
-            let _ = std::fs::remove_file(state.cache_dir.join(format!("thumb_{}_{size}.jpg", t.id)));
-        }
-    }
+    let conn = state.conn.lock().map_err(err)?;
+    coverfetch::store_manual(&conn, &state.covers_dir, &dir, &album, &artist, bytes).map_err(err)?;
     Ok(true)
 }
 
@@ -450,17 +431,19 @@ fn album_entry_tracks(
 /// Small cover image (cached on disk) so album grids stay light.
 #[tauri::command]
 async fn thumb(state: State<'_, AppState>, track_id: i64, size: u32) -> Result<Option<String>, String> {
-    let (path, fallback, cache_file) = {
+    let (path, fallback) = {
         let conn = state.conn.lock().map_err(err)?;
         let Some(row) = library::track_by_id(&conn, track_id).map_err(err)? else {
             return Ok(None);
         };
         let fb = assigned_art(&conn, &row);
-        (row.path, fb, state.cache_dir.join(format!("thumb_{track_id}_{size}.jpg")))
+        (row.path, fb)
     };
+    let cache_dir = state.cache_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         // while music plays only one cover is read from the disk at a time
         let _gate = if PLAYING.load(Ordering::Relaxed) { Some(THUMB_GATE.lock().unwrap_or_else(|e| e.into_inner())) } else { None };
+        let cache_file = cache_dir.join(art::thumb_name(Path::new(&path), fallback.as_deref(), size));
         make_thumb(&path, fallback, &cache_file, size)
     })
         .await
@@ -914,7 +897,7 @@ fn main() {
                 player,
                 scanning: AtomicBool::new(false),
                 art_busy: AtomicBool::new(false),
-                art_cancel: AtomicBool::new(false),
+                art_cancel: Default::default(),
                 tempo_busy: AtomicBool::new(false),
                 tempo_cancel: AtomicBool::new(false),
             });

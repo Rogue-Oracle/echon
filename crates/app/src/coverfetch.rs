@@ -13,11 +13,14 @@ use echon_core::rusqlite::Connection;
 use echon_core::{art, coverart, db};
 use serde::Serialize;
 use serde_json::Value;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
@@ -27,6 +30,8 @@ pub const MIN_SIDE: u32 = 250;
 /// Bump when the matching rules improve: albums tried with older rules are searched again.
 pub const MATCHER_VERSION: i64 = 3;
 const RETRY_AFTER_SECS: i64 = 7 * 24 * 3600;
+/// The longest one album may be searched before the job moves on (it is tried again next time).
+const ALBUM_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +60,8 @@ pub enum Outcome {
     /// Nothing found, but some servers were busy (rate limits), so the miss is not final:
     /// the album is searched again next time instead of after 7 days.
     Busy,
+    /// The person pressed Cancel: nothing is remembered about this album.
+    Cancelled,
 }
 
 enum SourceOut {
@@ -133,10 +140,73 @@ fn host_of(url: &str) -> String {
     url.split("//").nth(1).unwrap_or(url).split('/').next().unwrap_or("").to_string()
 }
 
+// ---------- time limit, Cancel and status of the search running on this thread ----------
+
+struct Search {
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    status: Box<dyn Fn(String)>,
+    provider: Cell<&'static str>,
+    last_status: RefCell<String>,
+}
+
+thread_local! {
+    /// Only set while a cover is searched; lyrics and artist lookups run without it.
+    static SEARCH: RefCell<Option<Rc<Search>>> = const { RefCell::new(None) };
+}
+
+fn current_search() -> Option<Rc<Search>> {
+    SEARCH.with(|s| s.borrow().clone())
+}
+
+/// Runs `f` with a time limit and a Cancel switch that every request inside it obeys.
+fn limited<T>(limit: Duration, cancel: Arc<AtomicBool>, status: impl Fn(String) + 'static, f: impl FnOnce() -> T) -> T {
+    let search = Search {
+        deadline: Instant::now() + limit,
+        cancel,
+        status: Box::new(status),
+        provider: Cell::new(""),
+        last_status: RefCell::new(String::new()),
+    };
+    SEARCH.with(|s| *s.borrow_mut() = Some(Rc::new(search)));
+    let out = f();
+    SEARCH.with(|s| *s.borrow_mut() = None);
+    out
+}
+
+fn cancelled() -> bool {
+    current_search().is_some_and(|s| s.cancel.load(Ordering::SeqCst))
+}
+
+fn out_of_time() -> bool {
+    current_search().is_some_and(|s| Instant::now() >= s.deadline)
+}
+
+/// Err when the search on this thread must stop now.
+fn check_stop() -> Result<()> {
+    if cancelled() {
+        Err(anyhow!("cancelled"))
+    } else if out_of_time() {
+        Err(anyhow!("server busy (time limit for this album reached)"))
+    } else {
+        Ok(())
+    }
+}
+
+fn tell(what: &str) {
+    let Some(s) = current_search() else { return };
+    let text = format!("{}: {what}", s.provider.get());
+    if !s.cancel.load(Ordering::SeqCst) && *s.last_status.borrow() != text {
+        (s.status)(text.clone());
+        *s.last_status.borrow_mut() = text;
+    }
+}
+
 /// Waits until this server may be called again: a minimum gap between calls (MusicBrainz asks
 /// for one per second, iTunes allows about 20 per minute) and a longer pause after it said "busy".
-fn wait_turn(host: &str) {
-    let gap_ms: u64 = if host.contains("musicbrainz") {
+/// A call is only booked when it is really made, so a cancelled wait does not delay anyone else.
+fn wait_turn(host: &str, why: &str) -> Result<()> {
+    let gap = Duration::from_millis(if host.contains("musicbrainz") {
         1100
     } else if host.contains("itunes") {
         3200
@@ -144,35 +214,96 @@ fn wait_turn(host: &str) {
         120
     } else {
         0
-    };
-    let wait = {
-        let mut last = LAST_CALL.lock().unwrap();
-        let paused = PAUSED.lock().unwrap();
-        let now = Instant::now();
-        let mut until = now;
-        if let Some((_, t)) = last.iter().find(|(h, _)| h == host) {
-            until = until.max(*t + Duration::from_millis(gap_ms));
-        }
-        if let Some((_, t)) = paused.iter().find(|(h, _)| h == host) {
-            until = until.max(*t);
-        }
-        match last.iter_mut().find(|(h, _)| h == host) {
-            Some(e) => e.1 = until,
-            None => last.push((host.to_string(), until)),
-        }
-        until.saturating_duration_since(now)
-    };
-    if !wait.is_zero() {
-        std::thread::sleep(wait);
+    });
+    loop {
+        check_stop()?;
+        let left = {
+            let mut last = LAST_CALL.lock().unwrap_or_else(|e| e.into_inner());
+            let paused = PAUSED.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let mut ready = now;
+            if let Some((_, t)) = last.iter().find(|(h, _)| h == host) {
+                ready = ready.max(*t + gap);
+            }
+            if let Some((_, t)) = paused.iter().find(|(h, _)| h == host) {
+                ready = ready.max(*t);
+            }
+            if ready <= now {
+                match last.iter_mut().find(|(h, _)| h == host) {
+                    Some(e) => e.1 = now,
+                    None => last.push((host.to_string(), now)),
+                }
+                return Ok(());
+            }
+            // no point in waiting for a turn that comes after the time limit
+            if current_search().is_some_and(|s| ready > s.deadline) {
+                return Err(anyhow!("server busy ({why}; the wait is longer than the time left)"));
+            }
+            ready - now
+        };
+        tell(&format!("{why}, waiting {} s", left.as_secs() + 1));
+        std::thread::sleep(left.min(Duration::from_millis(100)));
     }
 }
 
 fn pause_host(host: &str, secs: u64) {
     let until = Instant::now() + Duration::from_secs(secs);
-    let mut p = PAUSED.lock().unwrap();
+    let mut p = PAUSED.lock().unwrap_or_else(|e| e.into_inner());
     match p.iter_mut().find(|(h, _)| h == host) {
-        Some(e) => e.1 = until,
+        Some(e) => e.1 = e.1.max(until),
         None => p.push((host.to_string(), until)),
+    }
+}
+
+enum Reply {
+    Body(Vec<u8>),
+    Nothing,
+    Busy(u16),
+    Failed(String),
+}
+
+/// One request, made on a helper thread so that Cancel and the time limit do not have to wait for
+/// it (not even for a slow name lookup, which the request timeout does not cover). A request that
+/// is given up on ends by itself; its "busy" answer still pauses the server.
+fn request(host: &str, req: ureq::Request, attempt: u64) -> Result<Reply> {
+    let (tx, rx) = mpsc::channel();
+    let server = host.to_string();
+    std::thread::spawn(move || {
+        let reply = match req.call() {
+            Ok(r) => {
+                let mut buf = Vec::new();
+                match r.into_reader().take(25 * 1024 * 1024).read_to_end(&mut buf) {
+                    Ok(_) => Reply::Body(buf),
+                    Err(e) => Reply::Failed(e.to_string()),
+                }
+            }
+            Err(ureq::Error::Status(code, resp)) if code >= 500 || code == 429 => {
+                let secs = resp
+                    .header("Retry-After")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(4 + attempt * 6)
+                    .min(30);
+                pause_host(&server, if attempt < 2 { secs } else { secs.max(30) });
+                Reply::Busy(code)
+            }
+            Err(ureq::Error::Status(_, _)) => Reply::Nothing,
+            Err(e) => Reply::Failed(e.to_string()),
+        };
+        let _ = tx.send(reply);
+    });
+    let started = Instant::now();
+    loop {
+        check_stop()?;
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(reply) => return Ok(reply),
+            Err(RecvTimeoutError::Disconnected) => return Err(anyhow!("the request stopped unexpectedly")),
+            Err(RecvTimeoutError::Timeout) => {
+                let secs = started.elapsed().as_secs();
+                if secs >= 2 {
+                    tell(&format!("waiting for a reply ({secs} s)"));
+                }
+            }
+        }
     }
 }
 
@@ -180,44 +311,37 @@ fn pause_host(host: &str, secs: u64) {
 /// A busy server (429 / 5xx) is retried twice after a wait (its Retry-After if it sends one);
 /// when it stays busy the server is left alone for a while so the rest of the job slows down
 /// instead of failing.
-fn fetch_retry(url: &str, build: impl Fn() -> ureq::Request) -> Result<Option<ureq::Response>> {
+fn fetch_retry(url: &str, build: impl Fn() -> ureq::Request) -> Result<Option<Vec<u8>>> {
     let host = host_of(url);
     if is_down(&host) {
         return Err(anyhow!("{host} cannot be reached from this computer (skipped for a few minutes)"));
     }
-    let mut last_err = String::from("server busy");
+    let mut why = String::from("rate limit");
+    let mut code = 0;
     for attempt in 0..3u64 {
-        wait_turn(&host);
-        match build().call() {
-            Ok(r) => {
+        wait_turn(&host, &why)?;
+        tell("searching");
+        match request(&host, build(), attempt)? {
+            Reply::Body(b) => {
                 note_ok(&host);
-                return Ok(Some(r));
+                return Ok(Some(b));
             }
-            Err(ureq::Error::Status(code, resp)) if code >= 500 || code == 429 => {
-                note_ok(&host);
-                let secs = resp
-                    .header("Retry-After")
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .unwrap_or(4 + attempt * 6)
-                    .min(30);
-                last_err = format!("server busy ({code})");
-                if attempt < 2 {
-                    std::thread::sleep(Duration::from_secs(secs));
-                } else {
-                    pause_host(&host, secs.max(30));
-                }
-            }
-            Err(ureq::Error::Status(_, _)) => {
+            Reply::Nothing => {
                 note_ok(&host);
                 return Ok(None);
             }
-            Err(e) => {
+            Reply::Busy(c) => {
+                note_ok(&host);
+                code = c;
+                why = format!("server busy ({c}), retry {} of 2", attempt + 1);
+            }
+            Reply::Failed(e) => {
                 note_fail(&host);
                 return Err(anyhow!("{e}"));
             }
         }
     }
-    Err(anyhow!(last_err))
+    Err(anyhow!("server busy ({code})"))
 }
 
 pub(crate) fn get_json(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -> Result<Option<Value>> {
@@ -229,15 +353,13 @@ pub(crate) fn get_json(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -
         req
     };
     match fetch_retry(url, build)? {
-        Some(r) => Ok(Some(r.into_json::<Value>()?)),
+        Some(body) => Ok(Some(serde_json::from_slice(&body)?)),
         None => Ok(None),
     }
 }
 
 pub(crate) fn get_image(agent: &ureq::Agent, url: &str) -> Result<Option<(Vec<u8>, &'static str)>> {
-    let Some(r) = fetch_retry(url, || agent.get(url))? else { return Ok(None) };
-    let mut buf = Vec::new();
-    r.into_reader().take(25 * 1024 * 1024).read_to_end(&mut buf)?;
+    let Some(buf) = fetch_retry(url, || agent.get(url))? else { return Ok(None) };
     Ok(valid_image(&buf).map(|ext| (buf, ext)))
 }
 
@@ -637,21 +759,37 @@ fn search_variants(artist: &str, album: &str, various: bool) -> Vec<(String, Str
     v
 }
 
+type Src = fn(&ureq::Agent, &[String], &str, bool) -> Result<SourceOut>;
+
 /// Try every source with every spelling. Returns the outcome and plain-language lines.
 pub fn find_cover(artist: &str, album: &str, various: bool) -> (Outcome, Vec<String>) {
-    let agent = agent();
-    type Src = fn(&ureq::Agent, &[String], &str, bool) -> Result<SourceOut>;
     let sources: [(&str, Src); 3] = [("Deezer", deezer), ("MusicBrainz", musicbrainz), ("iTunes", itunes)];
+    search_sources(&sources, artist, album, various)
+}
+
+fn search_sources(sources: &[(&'static str, Src)], artist: &str, album: &str, various: bool) -> (Outcome, Vec<String>) {
+    let agent = agent();
     let variants = search_variants(artist, album, various);
     let mut answered = false; // at least one server said "no match"
     let mut busy = 0usize; // servers that were busy
     let mut down = 0usize; // servers that could not be reached at all
     let mut other_down = 0usize; // ... other than MusicBrainz
     let mut parts = Vec::new();
+    let mut timed_out = false;
     for (i, (va, vb, vv)) in variants.iter().enumerate() {
         let names = artist_names(va);
         let mut lines = Vec::new();
-        for (name, src) in sources {
+        for &(name, src) in sources {
+            if cancelled() {
+                return (Outcome::Cancelled, parts);
+            }
+            if out_of_time() {
+                timed_out = true;
+                break;
+            }
+            if let Some(s) = current_search() {
+                s.provider.set(name);
+            }
             match src(&agent, &names, vb, *vv) {
                 Ok(SourceOut::Found(f)) => return (Outcome::Found(f), parts),
                 Ok(SourceOut::NoMatch(why)) => {
@@ -681,8 +819,21 @@ pub fn find_cover(artist: &str, album: &str, various: bool) -> (Outcome, Vec<Str
         } else {
             parts.push(format!("As \u{201c}{va} \u{2013} {vb}\u{201d}: {}", lines.join(", ")));
         }
+        if cancelled() {
+            return (Outcome::Cancelled, parts);
+        }
+        // a last request cut off by the time limit counts too
+        if timed_out || (out_of_time() && busy > 0) {
+            timed_out = true;
+            break;
+        }
     }
-    let outcome = if (busy > 0 || other_down > 0) && (answered || down == 0) {
+    if timed_out {
+        parts.push("Stopped at the time limit".to_string());
+    }
+    let outcome = if timed_out {
+        Outcome::Busy
+    } else if (busy > 0 || other_down > 0) && (answered || down == 0) {
         // a server that should have answered did not: the miss is not final
         Outcome::Busy
     } else if answered {
@@ -845,7 +996,7 @@ fn build_reason(note: Option<&str>, parts: &[String]) -> String {
     s
 }
 
-pub fn run_job(app: &AppHandle, db_path: &Path, covers_dir: &Path, force: bool, cancel: &AtomicBool) {
+pub fn run_job(app: &AppHandle, db_path: &Path, covers_dir: &Path, force: bool, cancel: &Arc<AtomicBool>) {
     cancel.store(false, Ordering::SeqCst);
     let mut p = ArtProgress {
         done: false,
@@ -907,10 +1058,10 @@ pub fn run_job(app: &AppHandle, db_path: &Path, covers_dir: &Path, force: bool, 
         let next = std::sync::atomic::AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let was_cancelled = AtomicBool::new(false);
-        let shared = std::sync::Mutex::new((p.clone(), 0usize, 0usize)); // (progress, busy, offline in a row)
+        let shared = Arc::new(Mutex::new((p.clone(), 0usize, 0usize))); // (progress, busy, offline in a row)
         std::thread::scope(|sc| {
             for w in 0..WORKERS {
-                let (todo, next, stop, was_cancelled, shared) = (&todo, &next, &stop, &was_cancelled, &shared);
+                let (todo, next, stop, was_cancelled, shared) = (&todo, &next, &stop, &was_cancelled, shared.clone());
                 sc.spawn(move || {
                     let Ok(conn) = db::open(db_path) else { return };
                     loop {
@@ -937,9 +1088,25 @@ pub fn run_job(app: &AppHandle, db_path: &Path, covers_dir: &Path, force: bool, 
                             emit(app, g.0.clone());
                         }
                         let various = a.artist == "Various Artists";
-                        let (outcome, parts) = find_cover(&a.artist, &a.album, various);
+                        let status = {
+                            let (app, shared) = (app.clone(), shared.clone());
+                            let current = format!("{} \u{2013} {}", a.artist, a.album);
+                            move |what: String| {
+                                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                g.0.current = current.clone();
+                                g.0.message = format!("Searching {}/{} \u{b7} {what}", g.0.checked + 1, g.0.total);
+                                emit(&app, g.0.clone());
+                            }
+                        };
+                        let (outcome, parts) = limited(ALBUM_DEADLINE, cancel.clone(), status, || {
+                            find_cover(&a.artist, &a.album, various)
+                        });
                         let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
                         match outcome {
+                            Outcome::Cancelled => {
+                                was_cancelled.store(true, Ordering::SeqCst);
+                                return;
+                            }
                             Outcome::Found(f) => {
                                 g.2 = 0;
                                 if store(&conn, covers_dir, a, f).is_ok() {
@@ -958,7 +1125,7 @@ pub fn run_job(app: &AppHandle, db_path: &Path, covers_dir: &Path, force: bool, 
                                 g.2 = 0;
                                 g.1 += 1;
                                 let reason = format!(
-                                    "The music-info servers were busy, so this is not final and Echon will try again next time. {}",
+                                    "The music-info servers were busy or too slow, so this is not final and Echon will try again next time. {}",
                                     build_reason(note.as_deref(), &parts)
                                 );
                                 let _ = coverart::save_missing(&conn, &a.dir, &a.album, &reason, 0);
@@ -978,7 +1145,7 @@ pub fn run_job(app: &AppHandle, db_path: &Path, covers_dir: &Path, force: bool, 
                 });
             }
         });
-        let (done_p, busy, _) = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+        let (done_p, busy, _) = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
         p = done_p;
         busy_count = busy;
         if was_cancelled.load(Ordering::SeqCst) {
@@ -999,7 +1166,7 @@ pub fn run_job(app: &AppHandle, db_path: &Path, covers_dir: &Path, force: bool, 
             p.message = format!("Album art: found {} of {} ({} not found)", p.found, p.total, p.not_found);
             if busy_count > 0 {
                 p.message.push_str(&format!(
-                    "; {busy_count} were skipped because the servers were busy, press Find missing album art again in a few minutes"
+                    "; {busy_count} were skipped because the servers were busy or slow, press Find missing album art again in a few minutes"
                 ));
             }
         }
@@ -1035,7 +1202,9 @@ pub fn retry_one(
         lang: String::new(),
     };
     let various = search_artist == "Various Artists";
-    let (outcome, parts) = find_cover(search_artist, search_album, various);
+    let (outcome, parts) = limited(ALBUM_DEADLINE, Arc::default(), |_| {}, || {
+        find_cover(search_artist, search_album, various)
+    });
     match outcome {
         Outcome::Found(f) => {
             let src = f.source;
@@ -1049,13 +1218,14 @@ pub fn retry_one(
         }
         Outcome::Busy => {
             let reason = format!(
-                "Searched as \u{201c}{search_artist} \u{2013} {search_album}\u{201d}. The music-info servers were busy. {}",
+                "Searched as \u{201c}{search_artist} \u{2013} {search_album}\u{201d}. The music-info servers were busy or too slow. {}",
                 parts.join(" \u{b7} ")
             );
             let _ = coverart::save_missing(&conn, dir, album, &reason, 0);
-            Ok(format!("The music-info servers are busy right now. Try again in a minute. {}", parts.join(" \u{b7} ")))
+            Ok(format!("The music-info servers are busy or slow right now. Try again in a minute. {}", parts.join(" \u{b7} ")))
         }
         Outcome::Offline => Err(anyhow!("No internet connection")),
+        Outcome::Cancelled => Ok("Search cancelled.".to_string()),
     }
 }
 
@@ -1165,5 +1335,106 @@ mod name_tests {
         // very generic titles are never searched by album name alone
         let v = search_variants("Elton John", "Greatest Hits", false);
         assert!(!v.iter().any(|x| x.0.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    /// A local server: with `answer` None it accepts and never replies.
+    fn server(answer: Option<&'static str>) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for mut c in l.incoming().flatten() {
+                if let Some(a) = answer {
+                    let _ = c.read(&mut [0u8; 2048]);
+                    let _ = c.write_all(a.as_bytes());
+                }
+                open.push(c);
+            }
+        });
+        url
+    }
+
+    fn get(url: &str) -> Result<Option<Value>> {
+        get_json(&agent(), url, &[])
+    }
+
+    fn cancel_soon() -> Arc<AtomicBool> {
+        let c = Arc::new(AtomicBool::new(false));
+        let other = c.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            other.store(true, Ordering::SeqCst);
+        });
+        c
+    }
+
+    const BUSY: &str = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 20\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    #[test]
+    fn stalled_server_is_given_up_at_the_time_limit() {
+        let url = server(None);
+        let start = Instant::now();
+        let r = limited(Duration::from_millis(500), Arc::default(), |_| {}, || get(&url));
+        assert!(r.unwrap_err().to_string().contains("busy"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn cancel_interrupts_a_request_and_a_retry_wait() {
+        for url in [server(None), server(Some(BUSY))] {
+            let start = Instant::now();
+            let r = limited(Duration::from_secs(60), cancel_soon(), |_| {}, || get(&url));
+            assert_eq!(r.unwrap_err().to_string(), "cancelled");
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+    }
+
+    #[test]
+    fn busy_pause_stays_after_the_search_that_saw_it_ends() {
+        let url = server(Some(BUSY));
+        let _ = limited(Duration::from_millis(500), Arc::default(), |_| {}, || get(&url));
+        let start = Instant::now();
+        let r = limited(Duration::from_secs(5), Arc::default(), |_| {}, || get(&url));
+        assert!(r.unwrap_err().to_string().contains("longer than the time left"));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    static STALLED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    fn stalled(a: &ureq::Agent, _: &[String], _: &str, _: bool) -> Result<SourceOut> {
+        get_json(a, STALLED.get_or_init(|| server(None)), &[])?;
+        Ok(SourceOut::NoMatch("no match".into()))
+    }
+
+    fn empty(_: &ureq::Agent, _: &[String], _: &str, _: bool) -> Result<SourceOut> {
+        Ok(SourceOut::NoMatch("no match".into()))
+    }
+
+    #[test]
+    fn timeout_is_temporary_and_the_next_album_still_runs() {
+        let slow: [(&'static str, Src); 2] = [("Empty", empty), ("Stalled", stalled)];
+        let run = |sources: &[(&'static str, Src)]| {
+            limited(Duration::from_millis(500), Arc::default(), |_| {}, || {
+                search_sources(sources, "Seal", "Hits", false).0
+            })
+        };
+        assert!(matches!(run(&slow), Outcome::Busy)); // not remembered as "no cover"
+        assert!(matches!(run(&[("Empty", empty)]), Outcome::NotFound));
+    }
+
+    #[test]
+    fn status_names_the_wait() {
+        let url = server(Some(BUSY));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        let _ = limited(Duration::from_secs(60), cancel_soon(), move |t| log.borrow_mut().push(t), || get(&url));
+        assert!(seen.borrow().iter().any(|t| t.contains("retry 1 of 2, waiting")));
     }
 }

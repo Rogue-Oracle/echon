@@ -46,6 +46,28 @@ pub fn folder_art_path(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// File name of the cached small picture for a song. It is made from what the picture
+/// comes from (the song file, the folder cover and the fetched cover: path, size and time
+/// of each), never from the track id: ids are reused, and a cached file named after one
+/// could show another song's cover.
+pub fn thumb_name(track: &Path, fetched: Option<&Path>, size: u32) -> String {
+    let folder = track.parent().and_then(folder_art_path);
+    let mut key = Vec::new();
+    for source in [Some(track), folder.as_deref(), fetched] {
+        if let Some(p) = source {
+            key.extend_from_slice(p.as_os_str().as_encoded_bytes());
+            if let Ok(m) = std::fs::metadata(p) {
+                key.extend(m.len().to_le_bytes());
+                let time = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                key.extend(time.unwrap_or_default().as_nanos().to_le_bytes());
+            }
+        }
+        key.push(0);
+    }
+    // "v2": thumbnails named the old way are never read again
+    format!("thumb_v2_{:016x}_{size}.jpg", crate::tags::art_hash(&key) as u64)
+}
+
 fn is_disc_folder(name: &str) -> bool {
     let n = name.trim();
     for prefix in ["cd", "disc", "disk"] {
@@ -138,6 +160,32 @@ mod tests {
         assert!(folder_art_path(&d).is_none());
         let d = make_dir("none", &["a.flac"]);
         assert!(folder_art_path(&d).is_none());
+    }
+
+    #[test]
+    fn thumb_name_follows_the_picture_source() {
+        let d = make_dir("thumbs", &["a.mp3", "b.mp3"]);
+        let (a, b) = (d.join("a.mp3"), d.join("b.mp3"));
+        let first = thumb_name(&a, None, 260);
+        assert_eq!(first, thumb_name(&a, None, 260)); // unchanged: cache is reused
+        assert_ne!(first, thumb_name(&b, None, 260)); // another song, whatever its id
+        assert_ne!(first, thumb_name(&a, None, 700));
+
+        std::fs::write(&a, vec![1u8; 4000]).unwrap(); // tags or embedded art edited
+        let edited = thumb_name(&a, None, 260);
+        assert_ne!(first, edited);
+
+        std::fs::write(d.join("cover.jpg"), vec![2u8; 3000]).unwrap();
+        let with_folder = thumb_name(&a, None, 260);
+        assert_ne!(edited, with_folder);
+        std::fs::write(d.join("cover.jpg"), vec![3u8; 3500]).unwrap();
+        assert_ne!(with_folder, thumb_name(&a, None, 260));
+
+        let fetched = d.join("fetched.bin");
+        std::fs::write(&fetched, vec![4u8; 3000]).unwrap();
+        let with_fetched = thumb_name(&a, Some(&fetched), 260);
+        std::fs::write(&fetched, vec![5u8; 3500]).unwrap();
+        assert_ne!(with_fetched, thumb_name(&a, Some(&fetched), 260));
     }
 
     #[test]
