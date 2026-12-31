@@ -28,7 +28,7 @@ const USER_AGENT: &str = "Echon/1.0 (local music player)";
 /// Pictures smaller than this (shorter side, in pixels) do not count as album art.
 pub const MIN_SIDE: u32 = 250;
 /// Bump when the matching rules improve: albums tried with older rules are searched again.
-pub const MATCHER_VERSION: i64 = 3;
+pub const MATCHER_VERSION: i64 = 4;
 const RETRY_AFTER_SECS: i64 = 7 * 24 * 3600;
 /// The longest one album may be searched before the job moves on (it is tried again next time).
 const ALBUM_DEADLINE: Duration = Duration::from_secs(60);
@@ -455,7 +455,31 @@ fn dice(a: &str, b: &str) -> f64 {
     2.0 * shared as f64 / total
 }
 
+/// The words that tell one volume of a series from another: numbers and roman numerals.
+fn series_numbers(s: &str) -> Vec<String> {
+    let lower = strip_brackets(s).to_lowercase().replace('–', "-");
+    let base = match lower.find(" - ") {
+        Some(pos) if JUNK_WORDS.iter().any(|w| lower[pos + 3..].contains(w)) => &lower[..pos],
+        _ => lower.as_str(),
+    };
+    let mut out = Vec::new();
+    let mut disc = false;
+    for w in base.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        let number = w.chars().all(|c| c.is_ascii_digit());
+        if !(disc && number)
+            && (number || matches!(w, "ii" | "iii" | "iv" | "v" | "vi" | "vii" | "viii" | "ix" | "x"))
+        {
+            out.push(w.to_string());
+        }
+        disc = matches!(w, "disc" | "disk" | "cd");
+    }
+    out
+}
+
 pub(crate) fn same_title(a: &str, b: &str) -> bool {
+    if series_numbers(a) != series_numbers(b) {
+        return false; // "Greatest Hits" is not "Greatest Hits II"
+    }
     let (x, y) = (title_key(a), title_key(b));
     if x.is_empty() || y.is_empty() {
         return false;
@@ -1291,6 +1315,9 @@ mod tests {
         assert!(same_title("Thriller (Deluxe Edition)", "Thriller"));
         assert!(same_title("Dark Side of the Moon Disc 1", "Dark Side of the Moon"));
         assert!(!same_title("Thriller", "Bad"));
+        assert!(!same_title("Greatest Hits", "Greatest Hits II"));
+        assert!(!same_title("Now That's What I Call Music 5", "Now That's What I Call Music 50"));
+        assert!(same_title("Led Zeppelin IV", "Led Zeppelin IV (Remastered)"));
         assert!(!same_title("", "Bad"));
     }
 

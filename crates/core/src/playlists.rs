@@ -44,7 +44,8 @@ pub fn delete(conn: &Connection, id: i64) -> Result<()> {
 pub fn list(conn: &Connection) -> Result<Vec<Playlist>> {
     let mut stmt = conn.prepare(
         "SELECT p.id, p.name,
-                (SELECT count(*) FROM playlist_tracks WHERE playlist_id = p.id)
+                (SELECT count(*) FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+                  WHERE pt.playlist_id = p.id AND t.missing = 0)
          FROM playlists p ORDER BY p.name COLLATE NOCASE",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -82,7 +83,7 @@ pub fn tracks(conn: &Connection, playlist_id: i64) -> Result<Vec<(i64, TrackRow)
     let mut stmt = conn.prepare(&format!(
         "SELECT pt.id, {COLS} FROM playlist_tracks pt
          JOIN tracks t ON t.id = pt.track_id
-         WHERE pt.playlist_id = ?1 ORDER BY pt.position, pt.id"
+         WHERE pt.playlist_id = ?1 AND t.missing = 0 ORDER BY pt.position, pt.id"
     ))?;
     let rows = stmt.query_map([playlist_id], |r| Ok((r.get(0)?, map_row_at(r, 1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

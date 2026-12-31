@@ -54,6 +54,8 @@ pub struct Feeder {
     pub out_rate: u32,
     pub out_channels: u16,
     pub caps: Arc<OutputCaps>,
+    /// In exclusive mode: (rate, channels, bits) of the song the stream was opened for.
+    pub exclusive_source: Option<(u32, u16, u32)>,
     pub prod: HeapProd<f32>,
     pub cancel: Arc<AtomicBool>,
     pub boundaries: Arc<Mutex<VecDeque<Boundary>>>,
@@ -109,6 +111,18 @@ pub fn remap_channels(src: &[f32], src_ch: usize, out_ch: usize, out: &mut Vec<f
             for c in 0..out_ch {
                 out.push(if c < src_ch { frame[c] } else { 0.0 });
             }
+        }
+    }
+}
+
+/// (rate, channels, bits) of a song, worked out the same way the engine does when opening it.
+pub(crate) fn source_format(it: &QueueItem) -> Option<(u32, u16, u32)> {
+    let known = it.bit_depth.map(|b| b as u32);
+    match (it.sample_rate, it.channels, known) {
+        (Some(r), Some(c), Some(b)) => Some((r, c, b)),
+        _ => {
+            let (r, c, probed) = crate::decode::probe_info(&it.path).ok()?;
+            Some((it.sample_rate.unwrap_or(r), it.channels.unwrap_or(c), known.or(probed).unwrap_or(24)))
         }
     }
 }
@@ -195,14 +209,19 @@ impl Feeder {
                 return FeederExit::Finished;
             };
             uid = next.uid;
-            if let Some((rate, ch)) = self.next_format(&next) {
-                if (rate, ch) != (self.out_rate, self.out_channels) && self.caps.supports(rate, ch)
-                {
+            // Exclusive mode: any change of source format is negotiated with the device again
+            // (the shared-mode list in `caps` says nothing about what it takes exclusively).
+            let reopen = match self.exclusive_source {
+                Some(now) => source_format(&next).is_some_and(|f| f != now),
+                None => self.next_format(&next).is_some_and(|(rate, ch)| {
+                    (rate, ch) != (self.out_rate, self.out_channels) && self.caps.supports(rate, ch)
+                }),
+            };
+            if reopen {
                     if self.drain_at_end && !self.drain() {
                         return FeederExit::Cancelled;
                     }
                     return FeederExit::NeedsReopen(uid);
-                }
             }
         }
     }
@@ -468,6 +487,7 @@ mod tests {
             start_ms: 0,
             out_rate,
             out_channels: 2,
+            exclusive_source: None,
             caps: Arc::new(OutputCaps {
                 ranges: vec![],
                 default_rate: 48000,
@@ -511,5 +531,32 @@ mod tests {
         assert_eq!(out, vec![0.5, 0.5]);
         remap_channels(&[1.0, 2.0], 2, 2, &mut out);
         assert_eq!(out, vec![1.0, 2.0]);
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn bit_depth_is_part_of_the_source_format() {
+        let song = |rate, bits| QueueItem {
+            uid: 1,
+            path: "not-read.flac".into(),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            sample_rate: Some(rate),
+            channels: Some(2),
+            bit_depth: Some(bits),
+            duration_ms: None,
+            replaygain_track_db: None,
+            replaygain_album_db: None,
+            track_peak: None,
+            album_peak: None,
+        };
+        assert_ne!(source_format(&song(44_100, 16)), source_format(&song(44_100, 24)));
+        assert_ne!(source_format(&song(44_100, 24)), source_format(&song(96_000, 24)));
+        assert_eq!(source_format(&song(96_000, 24)), Some((96_000, 2, 24)));
     }
 }

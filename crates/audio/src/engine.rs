@@ -735,6 +735,7 @@ impl Engine {
             out_rate: s.out.rate,
             out_channels: s.out.channels,
             caps,
+            exclusive_source: s.out.exclusive.then_some((src_rate, src_ch, src_bits)),
             prod,
             cancel: cancel.clone(),
             boundaries: s.boundaries.clone(),

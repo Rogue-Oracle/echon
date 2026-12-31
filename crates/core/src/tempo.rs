@@ -15,7 +15,7 @@ pub const SLOW_SQL: &str = "(x.bpm > 0 AND ((x.bpm <= 100 AND x.level <= -13) OR
 pub fn pending_ids(conn: &Connection) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(
         "SELECT t.id FROM tracks t
-         WHERE NOT EXISTS (SELECT 1 FROM tempo x WHERE x.track_id = t.id)
+         WHERE t.missing = 0 AND NOT EXISTS (SELECT 1 FROM tempo x WHERE x.track_id = t.id)
          ORDER BY (SELECT count(*) FROM plays p WHERE p.track_id = t.id) DESC, t.id",
     )?;
     let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
@@ -42,9 +42,9 @@ pub fn save(conn: &Connection, track_id: i64, bpm: i64, level: i64, pulse: i64) 
 pub fn counts(conn: &Connection) -> Result<(i64, i64, i64)> {
     let one = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
     Ok((
-        one("SELECT count(*) FROM tempo")?,
-        one("SELECT count(*) FROM tracks")?,
-        one(&format!("SELECT count(*) FROM tempo x WHERE {SLOW_SQL}"))?,
+        one("SELECT count(*) FROM tempo x JOIN tracks t ON t.id = x.track_id WHERE t.missing = 0")?,
+        one("SELECT count(*) FROM tracks WHERE missing = 0")?,
+        one(&format!("SELECT count(*) FROM tempo x JOIN tracks t ON t.id = x.track_id WHERE t.missing = 0 AND {SLOW_SQL}"))?,
     ))
 }
 

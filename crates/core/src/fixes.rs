@@ -55,7 +55,7 @@ fn load(conn: &Connection) -> Result<Vec<Raw>> {
     let mut stmt = conn.prepare(
         "SELECT id, path, COALESCE(artist,''), COALESCE(album_artist,''), COALESCE(album,''),
                 track_no, disc_no, COALESCE(genre,''), COALESCE(title,'')
-         FROM tracks",
+         FROM tracks WHERE missing = 0",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(Raw {
@@ -338,7 +338,10 @@ pub fn detect(conn: &Connection) -> Result<i64> {
     }
     // fixes Echon suggested earlier that no longer apply (tags changed) are dropped
     let stored: Vec<(i64, String, String, i64)> = {
-        let mut stmt = tx.prepare("SELECT track_id, field, status, auto FROM fixes")?;
+        let mut stmt = tx.prepare(
+            "SELECT f.track_id, f.field, f.status, f.auto FROM fixes f JOIN tracks t ON t.id = f.track_id
+             WHERE t.missing = 0",
+        )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
@@ -395,7 +398,7 @@ pub fn list(conn: &Connection, limit: usize) -> Result<Vec<FixRow>> {
                 COALESCE(t.title,''), COALESCE(t.artist, t.album_artist, ''),
                 COALESCE(t.album,''), t.path
          FROM fixes f JOIN tracks t ON t.id = f.track_id
-         WHERE f.status != 'rejected'
+         WHERE f.status != 'rejected' AND t.missing = 0
          ORDER BY f.field, t.album COLLATE NOCASE, t.path
          LIMIT ?1",
     )?;

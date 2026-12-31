@@ -75,7 +75,7 @@ pub fn start_background(app: &AppHandle, with_tempo: bool) {
 fn run_arthash(app: &AppHandle, db_path: &Path) {
     let Ok(conn) = db::open(db_path) else { return };
     let todo: Vec<(i64, String)> = {
-        let Ok(mut stmt) = conn.prepare("SELECT id, path FROM tracks WHERE has_art = 1 AND art_hash IS NULL") else { return };
+        let Ok(mut stmt) = conn.prepare("SELECT id, path FROM tracks WHERE missing = 0 AND has_art = 1 AND art_hash IS NULL") else { return };
         let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) else { return };
         rows.flatten().collect()
     };
@@ -297,7 +297,7 @@ pub fn storage_report(state: State<'_, AppState>) -> Result<StorageDto, String> 
     let conn = state.conn.lock().map_err(err)?;
     let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     Ok(StorageDto {
-        songs: one("SELECT count(*) FROM tracks"),
+        songs: one("SELECT count(*) FROM tracks WHERE missing = 0"),
         database_bytes: db_bytes(&state.db_path),
         covers_bytes: dir_size(&state.covers_dir),
         cache_bytes: dir_size(&state.cache_dir),

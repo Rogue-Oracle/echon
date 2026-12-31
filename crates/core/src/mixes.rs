@@ -303,7 +303,7 @@ pub fn recent_albums(conn: &Connection, limit: usize) -> Result<(bool, Vec<Shelf
     let played = read(format!(
         "SELECT t.id, t.path, COALESCE((SELECT f.new FROM fixes f WHERE f.track_id = t.id AND f.field = 'album' AND f.status = 'applied'), t.album, ''), {ARTIST}
          FROM (SELECT track_id, MAX(played_at) AS m FROM plays GROUP BY track_id ORDER BY m DESC LIMIT 120) p
-         JOIN tracks t ON t.id = p.track_id ORDER BY p.m DESC"
+         JOIN tracks t ON t.id = p.track_id WHERE t.missing = 0 ORDER BY p.m DESC"
     ))?;
     let shelves = shelves_from(played, limit);
     if !shelves.is_empty() {
@@ -417,7 +417,7 @@ pub fn seed_artists(conn: &Connection, n: usize) -> Result<Vec<String>> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
     let by_plays = pick(format!(
-        "SELECT a FROM (SELECT {ARTIST} AS a FROM plays p JOIN tracks t ON t.id = p.track_id)
+        "SELECT a FROM (SELECT {ARTIST} AS a FROM plays p JOIN tracks t ON t.id = p.track_id WHERE t.missing = 0)
          WHERE a != '' AND lower(a) NOT IN {NOT_PEOPLE}
          GROUP BY lower(a) HAVING count(*) >= 3 ORDER BY count(*) DESC LIMIT {n}"
     ))?;
@@ -425,7 +425,7 @@ pub fn seed_artists(conn: &Connection, n: usize) -> Result<Vec<String>> {
         return Ok(by_plays);
     }
     pick(format!(
-        "SELECT a FROM (SELECT {ARTIST} AS a FROM tracks t)
+        "SELECT a FROM (SELECT {ARTIST} AS a FROM tracks t WHERE t.missing = 0)
          WHERE a != '' AND lower(a) NOT IN {NOT_PEOPLE}
          GROUP BY lower(a) HAVING count(*) >= 8 ORDER BY count(*) DESC LIMIT {n}"
     ))
@@ -492,7 +492,7 @@ pub fn mixes(conn: &Connection) -> Result<Vec<Mix>> {
     let by_plays: Option<String> = conn
         .query_row(
             &format!(
-                "SELECT a FROM (SELECT {ARTIST} AS a FROM plays p JOIN tracks t ON t.id = p.track_id)
+                "SELECT a FROM (SELECT {ARTIST} AS a FROM plays p JOIN tracks t ON t.id = p.track_id WHERE t.missing = 0)
                  WHERE a != '' AND lower(a) NOT IN {NOT_PEOPLE}
                  GROUP BY lower(a) HAVING count(*) >= 3 ORDER BY count(*) DESC LIMIT 1"
             ),
@@ -506,7 +506,7 @@ pub fn mixes(conn: &Connection) -> Result<Vec<Mix>> {
             let a: Option<String> = conn
                 .query_row(
                     &format!(
-                        "SELECT a FROM (SELECT {ARTIST} AS a FROM tracks t)
+                        "SELECT a FROM (SELECT {ARTIST} AS a FROM tracks t WHERE t.missing = 0)
                          WHERE a != '' AND lower(a) NOT IN {NOT_PEOPLE}
                          GROUP BY lower(a) ORDER BY count(*) DESC LIMIT 1"
                     ),

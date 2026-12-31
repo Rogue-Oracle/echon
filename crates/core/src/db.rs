@@ -230,6 +230,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=33554432; PRAGMA foreign_keys=ON;")?;
+    backup_before_upgrade(&conn, path)?;
     migrate(&conn)?;
     Ok(conn)
 }
@@ -241,51 +242,54 @@ pub fn open_in_memory() -> Result<Connection> {
     Ok(conn)
 }
 
+/// 1 = the last scan did not find the file: hidden, but its playlists, plays and fixes stay.
+const SCHEMA_V12: &str = "ALTER TABLE tracks ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;";
+
+const SCHEMAS: [&str; 12] = [
+    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12,
+];
+
+fn version_of(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map(|v| v as usize)
+}
+
+/// Each step and its version number are saved in one transaction: a crash leaves the database at
+/// the previous version, never half way.
 fn migrate(conn: &Connection) -> Result<()> {
-    let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < 1 {
-        conn.execute_batch(SCHEMA_V1)?;
-        conn.execute_batch("PRAGMA user_version = 1;")?;
+    while version_of(conn)? < SCHEMAS.len() {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let step = (|| -> Result<()> {
+            let v = version_of(conn)?; // another connection may have been first
+            if let Some(sql) = SCHEMAS.get(v) {
+                conn.execute_batch(sql)?;
+                conn.execute_batch(&format!("PRAGMA user_version = {}", v + 1))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = step {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        conn.execute_batch("COMMIT")?;
     }
-    if version < 2 {
-        conn.execute_batch(SCHEMA_V2)?;
-        conn.execute_batch("PRAGMA user_version = 2;")?;
+    Ok(())
+}
+
+/// Before an upgrade of an existing library, a copy is kept next to it: `<name>.v<old>.bak`.
+fn backup_before_upgrade(conn: &Connection, path: &Path) -> Result<()> {
+    let v = version_of(conn)?;
+    if v == 0 || v >= SCHEMAS.len() {
+        return Ok(());
     }
-    if version < 3 {
-        conn.execute_batch(SCHEMA_V3)?;
-        conn.execute_batch("PRAGMA user_version = 3;")?;
-    }
-    if version < 4 {
-        conn.execute_batch(SCHEMA_V4)?;
-        conn.execute_batch("PRAGMA user_version = 4;")?;
-    }
-    if version < 5 {
-        conn.execute_batch(SCHEMA_V5)?;
-        conn.execute_batch("PRAGMA user_version = 5;")?;
-    }
-    if version < 6 {
-        conn.execute_batch(SCHEMA_V6)?;
-        conn.execute_batch("PRAGMA user_version = 6;")?;
-    }
-    if version < 7 {
-        conn.execute_batch(SCHEMA_V7)?;
-        conn.execute_batch("PRAGMA user_version = 7;")?;
-    }
-    if version < 8 {
-        conn.execute_batch(SCHEMA_V8)?;
-        conn.execute_batch("PRAGMA user_version = 8;")?;
-    }
-    if version < 9 {
-        conn.execute_batch(SCHEMA_V9)?;
-        conn.execute_batch("PRAGMA user_version = 9;")?;
-    }
-    if version < 10 {
-        conn.execute_batch(SCHEMA_V10)?;
-        conn.execute_batch("PRAGMA user_version = 10;")?;
-    }
-    if version < 11 {
-        conn.execute_batch(SCHEMA_V11)?;
-        conn.execute_batch("PRAGMA user_version = 11;")?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".v{v}.bak"));
+    let copy = std::path::PathBuf::from(name);
+    if !copy.exists() {
+        // written under another name first, so a half-written copy is never taken for a backup
+        let part = copy.with_extension("part");
+        let _ = std::fs::remove_file(&part);
+        conn.execute("VACUUM INTO ?1", [part.to_string_lossy()])?;
+        std::fs::rename(&part, &copy)?;
     }
     Ok(())
 }
@@ -293,6 +297,23 @@ fn migrate(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_library_is_backed_up_and_upgraded() {
+        let path = std::env::temp_dir().join(format!("echon_upgrade_{}.db", std::process::id()));
+        let copy = std::path::PathBuf::from(format!("{}.v11.bak", path.display()));
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&copy));
+        {
+            let old = Connection::open(&path).unwrap();
+            for sql in &SCHEMAS[..11] {
+                old.execute_batch(sql).unwrap();
+            }
+            old.execute_batch("PRAGMA user_version = 11").unwrap();
+        }
+        assert_eq!(version_of(&open(&path).unwrap()).unwrap(), 12);
+        assert_eq!(version_of(&Connection::open(&copy).unwrap()).unwrap(), 11);
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&copy));
+    }
 
     #[test]
     fn migrates_and_fts_follows_inserts_updates_deletes() {

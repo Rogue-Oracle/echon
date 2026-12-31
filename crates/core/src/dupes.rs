@@ -24,9 +24,9 @@ use std::collections::HashMap;
 
 /// SQL condition (table alias `t`): this song is a lower-quality copy that is left out everywhere
 /// (lists, albums, artists, mixes) unless Settings > "Also show lower-quality copies" is on.
-pub const HIDDEN_SQL: &str = "(EXISTS (SELECT 1 FROM dupes d WHERE d.track_id = t.id AND d.status = 'auto') AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key = 'show_low_quality' AND s.value = '1'))";
+pub const HIDDEN_SQL: &str = "(t.missing = 1 OR (EXISTS (SELECT 1 FROM dupes d WHERE d.track_id = t.id AND d.status = 'auto') AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key = 'show_low_quality' AND s.value = '1')))";
 /// The same for queries that read `tracks` without an alias.
-pub const HIDDEN_PLAIN: &str = "(EXISTS (SELECT 1 FROM dupes d WHERE d.track_id = tracks.id AND d.status = 'auto') AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key = 'show_low_quality' AND s.value = '1'))";
+pub const HIDDEN_PLAIN: &str = "(tracks.missing = 1 OR (EXISTS (SELECT 1 FROM dupes d WHERE d.track_id = tracks.id AND d.status = 'auto') AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key = 'show_low_quality' AND s.value = '1')))";
 
 const SAME_SONG_MS: i64 = 3000;
 
@@ -59,7 +59,7 @@ fn load(conn: &Connection) -> Result<Vec<Cand>> {
                 COALESCE(t.duration_ms, 0), COALESCE(t.codec,''), COALESCE(t.bit_depth,0),
                 COALESCE(t.sample_rate,0), COALESCE(t.bitrate_kbps,0), t.size,
                 COALESCE((SELECT f.new FROM fixes f WHERE f.track_id = t.id AND f.field = 'album' AND f.status = 'applied'), t.album, '')
-         FROM tracks t"
+         FROM tracks t WHERE t.missing = 0"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |r| {
@@ -130,7 +130,8 @@ pub fn detect(conn: &Connection) -> Result<(i64, i64)> {
         rows.collect::<rusqlite::Result<_>>()?
     };
     let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM dupes", [])?;
+    // a missing song keeps the choice made by hand ("kept" / "pinned") for when it returns
+    tx.execute("DELETE FROM dupes WHERE status = 'auto' OR track_id IN (SELECT id FROM tracks WHERE missing = 0)", [])?;
     for g in &found {
         let pinned = g.iter().find(|c| old.get(&c.id).map(String::as_str) == Some("pinned"));
         let best = pinned
@@ -206,6 +207,7 @@ pub fn list(conn: &Connection, limit: usize) -> Result<Vec<Vec<Copy>>> {
                 COALESCE(t.codec,''), COALESCE(t.bit_depth,0), COALESCE(t.sample_rate,0), COALESCE(t.bitrate_kbps,0), t.path,
                 d.best_id, d.status
          FROM dupes d JOIN tracks t ON t.id = d.track_id
+         WHERE t.missing = 0
          ORDER BY d.best_id, t.id"
     );
     let mut stmt = conn.prepare(&sql)?;

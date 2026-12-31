@@ -473,6 +473,8 @@ body.novu .fsvu{display:none}
       <div id="folders"></div>
       <div class="srow"><button class="btn" id="addfolder">+ Add music folder…</button><button class="btn" id="rescan">Rescan folders</button></div>
       <div id="status"></div>
+      <div class="srow"><button class="btn" id="problems">Missing and unreadable files</button></div>
+      <div id="problemlist" class="fnote"></div>
     </section>
     <section>
       <h3>Output and sound quality</h3>
@@ -1872,14 +1874,39 @@ async function loadFolders() {
     box.appendChild(row);
   }
 }
+async function showProblems() {
+  const p = await call('library_problems');
+  const box = $('problemlist'); box.textContent = '';
+  if (!p) return;
+  if (!p.missing.length && !p.errors.length) { box.textContent = 'No missing or unreadable files.'; return; }
+  const list = (title, lines) => {
+    if (!lines.length) return;
+    box.appendChild(el('div', '', `${title} (${lines.length})`));
+    for (const t of lines.slice(0, 200)) box.appendChild(el('div', '', t));
+    if (lines.length > 200) box.appendChild(el('div', '', `…and ${lines.length - 200} more`));
+  };
+  list('Missing songs', p.missing.map((m) => m[2]));
+  list('Could not be read', p.errors.map((e) => `${e[0]}: ${e[1]}`));
+  if (p.missing.length) {
+    const forget = el('button', 'btn danger', 'Delete missing songs for good');
+    forget.onclick = () => {
+      const yes = el('button', 'btn danger', 'Yes, delete them with their playlist entries and history');
+      yes.onclick = async () => { await call('forget_missing'); await loadPlaylists(); await showProblems(); };
+      forget.replaceWith(yes);
+    };
+    box.appendChild(forget);
+  }
+}
+$('problems').onclick = showProblems;
 function confirmRemoveFolder(row, f) {
   row.className = 'frow fconfirm'; row.textContent = '';
-  row.append(el('div', '', `Remove “${shortPath(f)}” from Echon? Your files are not deleted; its songs leave the library and your playlists.`));
+  row.append(el('div', '', `Remove “${shortPath(f)}” from Echon? Your files are not deleted; its songs are hidden, and their playlists and history return if you add it again.`));
   const btns = el('div', 'btns');
   const yes = el('button', 'btn danger', 'Remove');
   const no = el('button', 'btn', 'Cancel');
   yes.onclick = async () => {
     await call('remove_folder', { path: f });
+    startScan(); // songs also inside another music folder come back
     S.albumsLoaded = false;
     await loadFolders(); await loadPlaylists(); await render();
   };
@@ -2099,6 +2126,7 @@ $('play').onclick = async () => {
 };
 $('vol').oninput = (e) => {
   call('set_volume', { volume: Number(e.target.value) / 100 });
+  localStorage.setItem('volume', e.target.value);
   fillRange($('vol')); $('fsvol').value = e.target.value; fillRange($('fsvol'));
 };
 
@@ -2756,6 +2784,8 @@ fsSyncControls();
   const savedDev = localStorage.getItem('device');
   if (savedDev) await invoke('set_device', { name: savedDev }).catch(() => {});
   await loadDevices();
+  $('vol').value = saved('volume', $('vol').value);
+  $('vol').dispatchEvent(new Event('input'));
   setInterval(loadDevices, 4000);
   await loadFolders();
   await loadPlaylists();

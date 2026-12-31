@@ -374,6 +374,9 @@ pub fn album_entry_tracks(conn: &Connection, dir: &str, album: &str) -> Result<V
 /// Albums whose songs carry the same picture inside the file are one album, even when their album
 /// tags differ or some songs ended up alone (same picture + same artist, or same picture + same folder).
 /// Only the way the library is shown changes; the tags and files stay as they are.
+/// Discs of one set sometimes carry different album names; more than this is not one set.
+const MAX_ALBUMS_PER_PICTURE: usize = 4;
+
 fn merge_by_picture(raw: &[AlbumEntry], groups: &mut Vec<albummatch::AlbumGroup>) {
     use std::collections::HashMap;
     let n = groups.len();
@@ -391,11 +394,18 @@ fn merge_by_picture(raw: &[AlbumEntry], groups: &mut Vec<albummatch::AlbumGroup>
         }
         r
     }
+    // a picture shared by many differently named albums (a placeholder, a label logo) proves nothing
+    let mut used: HashMap<i64, std::collections::HashSet<usize>> = HashMap::new();
+    for (gi, g) in groups.iter().enumerate() {
+        for h in g.members.iter().filter_map(|&m| raw[m].art_hash) {
+            used.entry(h).or_default().insert(gi);
+        }
+    }
     let mut seen: HashMap<(i64, String), usize> = HashMap::new();
     for (gi, g) in groups.iter().enumerate() {
         for &m in &g.members {
             let e = &raw[m];
-            let Some(h) = e.art_hash else { continue };
+            let Some(h) = e.art_hash.filter(|h| used[h].len() <= MAX_ALBUMS_PER_PICTURE) else { continue };
             for scope in [format!("a:{}", artist_key(&e.artist)), format!("d:{}", e.dir)] {
                 match seen.get(&(h, scope.clone())) {
                     Some(&other) => {
@@ -585,7 +595,8 @@ pub fn add_folder(conn: &Connection, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Removes the folder and every indexed track below it.
+/// Removes the folder. Its songs are hidden, not deleted: adding the folder again brings back
+/// their playlists, plays and fixes. `forget_missing` deletes them for good.
 pub fn remove_folder(conn: &Connection, path: &str) -> Result<()> {
     conn.execute("DELETE FROM folders WHERE path = ?1", [path])?;
     let all: Vec<(i64, String)> = {
@@ -596,10 +607,35 @@ pub fn remove_folder(conn: &Connection, path: &str) -> Result<()> {
     let root = std::path::Path::new(path);
     for (id, p) in all {
         if std::path::Path::new(&p).starts_with(root) {
-            conn.execute("DELETE FROM tracks WHERE id = ?1", [id])?;
+            conn.execute("UPDATE tracks SET missing = 1 WHERE id = ?1", [id])?;
         }
     }
     Ok(())
+}
+
+/// (title, artist, path) of every song the scans could not find.
+pub fn missing_songs(conn: &Connection) -> Result<Vec<(String, String, String)>> {
+    let mut q = conn.prepare(
+        "SELECT COALESCE(title, ''), COALESCE(artist, album_artist, ''), path
+         FROM tracks WHERE missing = 1 ORDER BY path",
+    )?;
+    let rows = q.query_map([], |r| {
+        let path: String = r.get(2)?;
+        Ok((r.get(0)?, r.get(1)?, path.split('\u{1}').next().unwrap_or("").to_string()))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Deletes the missing songs with their playlist entries, plays and fixes.
+pub fn forget_missing(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute("DELETE FROM tracks WHERE missing = 1", [])?)
+}
+
+/// (path, reason) of files and folders the last scan could not read.
+pub fn scan_problems(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut q = conn.prepare("SELECT path, error FROM scan_errors ORDER BY path")?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[derive(Debug)]
@@ -614,10 +650,10 @@ pub struct Stats {
 pub fn stats(conn: &Connection) -> Result<Stats> {
     let one = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
     Ok(Stats {
-        tracks: one("SELECT count(*) FROM tracks")?,
-        albums: one("SELECT count(DISTINCT COALESCE(album_artist, artist, '') || '|' || COALESCE(album,'')) FROM tracks WHERE album IS NOT NULL")?,
-        artists: one("SELECT count(DISTINCT COALESCE(album_artist, artist)) FROM tracks WHERE COALESCE(album_artist, artist) IS NOT NULL")?,
-        hires: one("SELECT count(*) FROM tracks WHERE codec != 'mp3' AND (bit_depth > 16 OR sample_rate > 48000)")?,
+        tracks: one("SELECT count(*) FROM tracks WHERE missing = 0")?,
+        albums: one("SELECT count(DISTINCT COALESCE(album_artist, artist, '') || '|' || COALESCE(album,'')) FROM tracks WHERE missing = 0 AND album IS NOT NULL")?,
+        artists: one("SELECT count(DISTINCT COALESCE(album_artist, artist)) FROM tracks WHERE missing = 0 AND COALESCE(album_artist, artist) IS NOT NULL")?,
+        hires: one("SELECT count(*) FROM tracks WHERE missing = 0 AND codec != 'mp3' AND (bit_depth > 16 OR sample_rate > 48000)")?,
         errors: one("SELECT count(*) FROM scan_errors")?,
     })
 }

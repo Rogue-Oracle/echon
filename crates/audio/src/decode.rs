@@ -41,7 +41,7 @@ fn open_inner(path: &Path, preload: bool) -> Result<Opened> {
     let file = File::open(path)?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let source: Box<dyn MediaSource> = if preload && len > 0 && len <= PRELOAD_MAX {
-        Box::new(ReadAhead::start(file, len))
+        Box::new(ReadAhead::cached(path, file, len))
     } else {
         Box::new(file)
     };
@@ -95,7 +95,6 @@ struct Ahead {
     /// the bytes read so far (capacity = file size, so it never moves while it fills)
     data: Vec<u8>,
     finished: bool,
-    closed: bool,
     error: Option<String>,
 }
 
@@ -112,18 +111,38 @@ struct ReadAhead {
     len: u64,
 }
 
+/// The file loaded last, so that seeking in it does not read the disk again.
+static LAST_LOADED: Mutex<Option<(FileKey, Arc<AheadShared>)>> = Mutex::new(None);
+
+type FileKey = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+
 impl ReadAhead {
+    /// Reuses the loaded bytes when this is the same, unchanged file as last time.
+    fn cached(path: &Path, file: File, len: u64) -> ReadAhead {
+        let key: FileKey = (path.to_path_buf(), len, file.metadata().and_then(|m| m.modified()).ok());
+        let mut last = LAST_LOADED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, shared)) = last.as_ref() {
+            if *k == key && shared.state.lock().is_ok_and(|g| g.error.is_none()) {
+                return ReadAhead { shared: shared.clone(), pos: 0, len };
+            }
+        }
+        *last = None; // let go of the previous song before making room for this one
+        let fresh = ReadAhead::start(file, len);
+        *last = Some((key, fresh.shared.clone()));
+        fresh
+    }
+
     fn start(mut file: File, len: u64) -> ReadAhead {
         let shared = Arc::new(AheadShared {
-            state: Mutex::new(Ahead { data: Vec::with_capacity(len as usize), finished: false, closed: false, error: None }),
+            state: Mutex::new(Ahead { data: Vec::with_capacity(len as usize), finished: false, error: None }),
             more: Condvar::new(),
         });
         let worker = shared.clone();
         std::thread::spawn(move || {
             let mut chunk = vec![0u8; 1 << 20];
             loop {
-                if worker.state.lock().map(|g| g.closed).unwrap_or(true) {
-                    return;
+                if Arc::strong_count(&worker) == 1 {
+                    return; // nobody wants this file any more
                 }
                 let n = match file.read(&mut chunk) {
                     Ok(n) => n,
@@ -149,14 +168,6 @@ impl ReadAhead {
             }
         });
         ReadAhead { shared, pos: 0, len }
-    }
-}
-
-impl Drop for ReadAhead {
-    fn drop(&mut self) {
-        if let Ok(mut g) = self.shared.state.lock() {
-            g.closed = true;
-        }
     }
 }
 
@@ -207,5 +218,24 @@ impl MediaSource for ReadAhead {
     }
     fn byte_len(&self) -> Option<u64> {
         Some(self.len)
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_open_reuses_the_loaded_file_until_it_changes() {
+        let path = std::env::temp_dir().join(format!("echon_cache_{}", std::process::id()));
+        std::fs::write(&path, b"one").unwrap();
+        let open = || ReadAhead::cached(&path, File::open(&path).unwrap(), std::fs::metadata(&path).unwrap().len());
+        let (a, b) = (open(), open());
+        assert!(Arc::ptr_eq(&a.shared, &b.shared));
+        std::fs::write(&path, b"changed").unwrap();
+        let mut text = String::new();
+        open().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "changed");
+        let _ = std::fs::remove_file(&path);
     }
 }

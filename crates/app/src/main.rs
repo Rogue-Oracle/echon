@@ -553,6 +553,27 @@ fn remove_folder(state: State<'_, AppState>, path: String) -> Result<(), String>
     library::remove_folder(&conn, &path).map_err(err)
 }
 
+#[derive(serde::Serialize)]
+struct Problems {
+    missing: Vec<(String, String, String)>,
+    errors: Vec<(String, String)>,
+}
+
+#[tauri::command]
+fn library_problems(state: State<'_, AppState>) -> Result<Problems, String> {
+    let conn = state.conn.lock().map_err(err)?;
+    Ok(Problems {
+        missing: library::missing_songs(&conn).map_err(err)?,
+        errors: library::scan_problems(&conn).map_err(err)?,
+    })
+}
+
+#[tauri::command]
+fn forget_missing(state: State<'_, AppState>) -> Result<usize, String> {
+    let conn = state.conn.lock().map_err(err)?;
+    library::forget_missing(&conn).map_err(err)
+}
+
 #[tauri::command]
 fn rescan(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if state.scanning.swap(true, Ordering::SeqCst) {
@@ -949,6 +970,8 @@ fn main() {
             add_folder,
             remove_folder,
             rescan,
+            library_problems,
+            forget_missing,
             list_playlists,
             create_playlist,
             rename_playlist,
