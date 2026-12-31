@@ -2058,8 +2058,52 @@ $('rescan').onclick = startScan;
 
 /* ---------------- playback ---------------- */
 // randomStart: with shuffle on, "play album / play all" begins on a random song
+/* ---------------- the queue survives a restart ---------------- */
+let savedQueue = '';
+function saveQueue() {
+  if (!S.queueReady) return;   // not before the last one has been read back
+  const at = S.queue[S.qIndex];
+  const data = JSON.stringify({
+    ids: S.queue.map((e) => e.id),
+    // the order before shuffling, as places in the queue above
+    orig: S.orig.map((o) => S.queue.findIndex((e) => e.uid === o.uid)).filter((i) => i >= 0),
+    index: Math.max(S.qIndex, 0),
+    ms: at && S.pos && S.pos.uid === at.uid ? S.pos.ms : 0,
+  });
+  if (data !== savedQueue) { savedQueue = data; try { localStorage.setItem('queue', data); } catch (_) {} }
+}
+async function restoreQueue() {
+  try {
+    const d = JSON.parse(localStorage.getItem('queue') || 'null');
+    if (!d || !d.ids.length || S.queue.length) return;
+    const entries = d.ids.map(mkEntry);
+    const kept = new Set(await invoke('restore_queue', { entries: wire(entries), index: d.index, ms: Math.round(d.ms) }));
+    if (S.queue.length) return;   // something was started meanwhile
+    const q = entries.filter((e) => kept.has(e.uid));
+    if (!q.length) return;
+    S.queue = q;
+    S.orig = d.orig.map((i) => entries[i]).filter((e) => e && kept.has(e.uid));
+    let i = q.indexOf(entries[d.index]);
+    const same = i >= 0;
+    if (!same) i = Math.min(entries.slice(0, d.index).filter((e) => kept.has(e.uid)).length, q.length - 1);
+    S.qIndex = i; S.resume = true;
+    const ms = same ? d.ms : 0;
+    S.pos = { uid: q[i].uid, ms };
+    paintQueueCount();
+    const [t] = await getDtos([q[i].id]);
+    if (!S.resume || !t) return;
+    S.playingId = q[i].id; setNowPlaying(t);
+    seek.max = t.durationMs || 0; seek.value = ms; $('pos').textContent = fmt(ms);
+    $('dur').textContent = fmt(t.durationMs || 0); fillRange(seek);
+    L.basePos = ms; redrawActive();
+  } catch (e) { console.error(e); } finally { S.queueReady = true; }
+}
+setInterval(saveQueue, 2000);
+window.addEventListener('beforeunload', saveQueue);
+
 async function startQueue(ids, index, randomStart = false) {
   if (!ids.length) return;
+  S.resume = false;
   const entries = ids.map(mkEntry);
   S.orig = entries.slice();
   let q = entries.slice(), i = index;
@@ -2120,6 +2164,7 @@ $('prev').onclick = () => call('prev_track');
 $('next').onclick = () => call('next_track');
 $('play').onclick = async () => {
   if (S.starting && !S.playing) return;   // a song is already being started: a second click must not restart it
+  if (S.resume) { call('toggle_pause'); return; }   // carry on where the last run stopped
   if (S.playing) call('toggle_pause');
   else if (S.src && S.view.type !== 'queue') startQueue(await S.src.allIds(), 0, true);
   else if (S.queue.length) call('play', { entries: wire(S.queue), index: Math.max(S.qIndex, 0) });
@@ -2132,7 +2177,7 @@ $('vol').oninput = (e) => {
 
 const seek = $('seek');
 seek.addEventListener('input', () => { S.seeking = true; $('pos').textContent = fmt(Number(seek.value)); fillRange(seek); });
-seek.addEventListener('change', () => { call('seek', { ms: Number(seek.value) }); S.seeking = false; });
+seek.addEventListener('change', () => { if (S.resume && S.pos) S.pos.ms = Number(seek.value); call('seek', { ms: Number(seek.value) }); S.seeking = false; });
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && document.body.classList.contains('fsopen')) { closeFs(); return; }
@@ -2192,7 +2237,7 @@ function redrawActive() {
 listen('player', async ({ payload: e }) => {
   switch (e.type) {
     case 'track': {
-      S.playing = true; S.starting = false; clearTimeout(S.startTimer);
+      S.playing = true; S.starting = false; clearTimeout(S.startTimer); S.resume = false;
       S.qIndex = S.queue.findIndex((q) => q.uid === e.uid);
       const entry = S.queue[S.qIndex];
       const id = entry ? entry.id : null;
@@ -2216,6 +2261,7 @@ listen('player', async ({ payload: e }) => {
         const q = S.queue.find((x) => x.uid === e.uid);
         if (q) invoke('log_play', { trackId: q.id }).catch(() => {});
       }
+      S.pos = { uid: e.uid, ms: e.positionMs };
       L.basePos = e.positionMs; L.baseAt = performance.now();
       if (e.durationMs != null) { seek.max = e.durationMs; $('dur').textContent = fmt(e.durationMs); }
       if (!S.seeking) { seek.value = e.positionMs; $('pos').textContent = fmt(e.positionMs); fillRange(seek); }
@@ -2225,7 +2271,7 @@ listen('player', async ({ payload: e }) => {
     case 'paused': S.paused = e.paused; setPlayButton(); break;
     case 'stopped':
     case 'ended':
-      S.playing = false; S.paused = false; S.playingId = null; S.starting = false;
+      S.playing = false; S.paused = false; S.playingId = null; S.starting = false; S.resume = false; S.pos = null;
       setNowPlaying(null); showPath(null); setPlayButton();
       if (S.view.type === 'lyrics') loadLyrics(null);
       seek.value = 0; $('pos').textContent = '0:00'; fillRange(seek); fsTick(0, 0); redrawActive();
@@ -2606,7 +2652,7 @@ $('fsnext').onclick = () => $('next').click();
 $('fsplay').onclick = () => $('play').click();
 $('fsvol').oninput = (e) => { $('vol').value = e.target.value; $('vol').dispatchEvent(new Event('input')); };
 $('fsseek').addEventListener('input', () => { S.seeking = true; $('fspos').textContent = fmt(Number($('fsseek').value)); fillRange($('fsseek')); });
-$('fsseek').addEventListener('change', () => { call('seek', { ms: Number($('fsseek').value) }); S.seeking = false; });
+$('fsseek').addEventListener('change', () => { if (S.resume && S.pos) S.pos.ms = Number($('fsseek').value); call('seek', { ms: Number($('fsseek').value) }); S.seeking = false; });
 new ResizeObserver(() => { fsx.rest = false; }).observe($('fs'));
 
 function openFs() {
@@ -2790,6 +2836,7 @@ fsSyncControls();
   await loadFolders();
   await loadPlaylists();
   await go({ type: 'home' }, { push: false });
+  await restoreQueue();
   if (S.folders.length) startScan();
 })();
 </script>

@@ -638,6 +638,12 @@ pub fn scan_problems(conn: &Connection) -> Result<Vec<(String, String)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// False for a song that is gone or marked missing.
+pub fn is_present(conn: &Connection, id: i64) -> Result<bool> {
+    let n: i64 = conn.query_row("SELECT count(*) FROM tracks WHERE id = ?1 AND missing = 0", [id], |r| r.get(0))?;
+    Ok(n > 0)
+}
+
 #[derive(Debug)]
 pub struct Stats {
     pub tracks: i64,

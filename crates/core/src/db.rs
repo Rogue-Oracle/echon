@@ -227,11 +227,14 @@ CREATE TABLE scan_errors (
 "#;
 
 pub fn open(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=33554432; PRAGMA foreign_keys=ON;")?;
     backup_before_upgrade(&conn, path)?;
     migrate(&conn)?;
+    // every transaction takes the write lock at its start and waits for it; one that only takes
+    // it at its first write fails at once with "database is locked" if another wrote meanwhile
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
     Ok(conn)
 }
 

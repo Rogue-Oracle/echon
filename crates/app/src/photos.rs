@@ -111,7 +111,7 @@ pub fn stop_photos() -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn photos_status(state: State<'_, AppState>) -> Result<PhotoStatus, String> {
     drop(state.conn.lock().map_err(err)?);
     Ok(status())

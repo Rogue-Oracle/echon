@@ -5,6 +5,8 @@ use rusqlite::{params, Connection, Transaction};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use rusqlite::TransactionBehavior;
 use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
@@ -72,7 +74,14 @@ pub fn scan(
     // new files that could be a moved track: decided after the walk, when we know what is missing
     let mut deferred: Vec<(String, i64, i64, tags::TrackInfo)> = Vec::new();
 
-    let tx = conn.transaction()?;
+    // The walk holds no lock: what it finds is written in short batches, so playlists and settings
+    // can be changed while a scan runs. Songs are only marked missing at the very end, so a scan
+    // that is interrupted never hides anything it had not reached.
+    let root_str = root.to_string_lossy().into_owned();
+    let registered = crate::library::folders(conn)?.contains(&root_str);
+    let mut ops: Vec<Op> = Vec::new();
+    let mut flushed = Instant::now();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut unreadable: Vec<PathBuf> = Vec::new();
     // problems under this folder are listed afresh by every scan
     let old_errors: Vec<String> = {
@@ -83,12 +92,19 @@ pub fn scan(
     for p in old_errors.iter().filter(|p| Path::new(p).starts_with(root)) {
         tx.execute("DELETE FROM scan_errors WHERE path = ?1", [p])?;
     }
+    tx.commit()?;
     for entry in WalkDir::new(root).follow_links(false) {
+        if ops.len() >= 100 || (!ops.is_empty() && flushed.elapsed() >= Duration::from_millis(500)) {
+            if !flush(conn, &mut ops, registered.then_some(root), ts)? {
+                return Ok(report); // the folder was removed while it was being scanned
+            }
+            flushed = Instant::now();
+        }
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
                 let at = e.path().unwrap_or(root).to_path_buf();
-                record_error(&tx, &at.to_string_lossy(), &e.to_string(), ts)?;
+                ops.push(Op::Error(at.to_string_lossy().into_owned(), e.to_string()));
                 unreadable.push(at);
                 report.failed += 1;
                 continue;
@@ -105,7 +121,7 @@ pub fn scan(
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(e) => {
-                record_error(&tx, &path_str, &e.to_string(), ts)?;
+                ops.push(Op::Error(path_str.clone(), e.to_string()));
                 report.failed += 1;
                 known.remove(&path_str); // it is there, only unreadable
                 continue;
@@ -127,8 +143,7 @@ pub fn scan(
                 .find(|(p, v)| p.contains('\u{1}') && original(p) == path_str && **v == (mtime, size))
                 .map(|(p, _)| p.clone());
             if let Some(back) = back {
-                set_aside(&tx, &path_str)?;
-                tx.execute("UPDATE tracks SET path = ?2, missing = 0 WHERE path = ?1", params![back, path_str])?;
+                ops.push(Op::Back { path: path_str, back: back.clone() });
                 known.remove(&back);
                 report.updated += 1;
                 continue;
@@ -136,7 +151,7 @@ pub fn scan(
         }
         if previous == Some((mtime, size)) {
             if gone.contains(&path_str) {
-                tx.execute("UPDATE tracks SET missing = 0 WHERE path = ?1", [&path_str])?;
+                ops.push(Op::Found(path_str));
                 report.updated += 1;
             } else {
                 report.unchanged += 1;
@@ -152,18 +167,19 @@ pub fn scan(
                     deferred.push((path_str, mtime, size, t));
                     continue;
                 }
-                if previous.is_some() && !same_song(&tx, &path_str, &t)? {
-                    set_aside(&tx, &path_str)?;
-                }
-                save_track(&tx, &path_str, mtime, size, &t, ts)?;
+                ops.push(Op::Save { path: path_str, mtime, size, info: Box::new(t), known: previous.is_some() });
                 if previous.is_some() { report.updated += 1 } else { report.added += 1 }
             }
             Err(e) => {
-                record_error(&tx, &path_str, &e.to_string(), ts)?;
+                ops.push(Op::Error(path_str, e.to_string()));
                 report.failed += 1;
             }
         }
     }
+    if !flush(conn, &mut ops, registered.then_some(root), ts)? {
+        return Ok(report);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     // what is below an unreadable folder is unknown, not missing
     known.retain(|p, _| !unreadable.iter().any(|dir| Path::new(p).starts_with(dir)));
@@ -216,6 +232,48 @@ pub fn scan(
     report.updated += reunite(&tx)?;
     tx.commit()?;
     Ok(report)
+}
+
+/// Something the walk found, waiting to be written.
+enum Op {
+    Error(String, String),
+    /// An unchanged file that had been marked missing.
+    Found(String),
+    /// A set-aside song is back at `path`.
+    Back { path: String, back: String },
+    Save { path: String, mtime: i64, size: i64, info: Box<tags::TrackInfo>, known: bool },
+}
+
+/// Writes one batch. False: `folder` (a registered music folder) was removed meanwhile; the batch
+/// is dropped and everything below it stays hidden.
+fn flush(conn: &mut Connection, ops: &mut Vec<Op>, folder: Option<&Path>, ts: i64) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(root) = folder {
+        if !crate::library::folders(&tx)?.iter().any(|f| Path::new(f) == root) {
+            ops.clear();
+            return Ok(false);
+        }
+    }
+    for op in ops.drain(..) {
+        match op {
+            Op::Error(path, e) => record_error(&tx, &path, &e, ts)?,
+            Op::Found(path) => {
+                tx.execute("UPDATE tracks SET missing = 0 WHERE path = ?1", [&path])?;
+            }
+            Op::Back { path, back } => {
+                set_aside(&tx, &path)?;
+                tx.execute("UPDATE tracks SET path = ?2, missing = 0 WHERE path = ?1", params![back, path])?;
+            }
+            Op::Save { path, mtime, size, info, known } => {
+                if known && !same_song(&tx, &path, &info)? {
+                    set_aside(&tx, &path)?;
+                }
+                save_track(&tx, &path, mtime, size, &info, ts)?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(true)
 }
 
 /// A song whose path was taken over by a different file is kept as `path` + U+0001 + id.
@@ -516,6 +574,35 @@ mod tests {
         assert_eq!(crate::playlists::tracks(&conn, 1).unwrap()[0].1.id, id);
         assert_eq!(count(&conn, "SELECT count(*) FROM tracks"), 1);
         let _ = (std::fs::remove_dir_all(&root), std::fs::remove_dir_all(&other));
+    }
+
+    #[test]
+    fn the_library_can_be_changed_while_a_scan_runs() {
+        let (root, mut conn) = one_song("busy_test");
+        for i in 0..150u32 {
+            std::fs::write(root.join("a").join(format!("{i}.wav")), wav(100 + i)).unwrap();
+        }
+        let other = Connection::open(root.join("library.db")).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap(); // fail at once if locked
+        scan(&mut conn, &root, |_, _| {
+            other.execute("UPDATE playlists SET name = name", []).unwrap();
+        })
+        .unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM tracks"), 151);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_interrupted_scan_hides_nothing() {
+        let (root, mut conn) = one_song("halt_test");
+        std::fs::write(root.join("a").join("other.wav"), wav(100)).unwrap();
+        scan(&mut conn, &root, |_, _| {}).unwrap();
+        let halted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan(&mut conn, &root, |_, _| panic!("stopped half way"))
+        }));
+        assert!(halted.is_err());
+        assert_eq!(count(&conn, "SELECT count(*) FROM tracks WHERE missing = 0"), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

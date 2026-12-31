@@ -341,7 +341,7 @@ pub async fn artist_page(state: State<'_, AppState>, artist: String) -> Result<A
 }
 
 /// The saved photo of an artist as a picture the page can show (None: not saved yet).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn artist_photo(state: State<'_, AppState>, artist: String) -> Result<Option<String>, String> {
     let conn = state.conn.lock().map_err(err)?;
     Ok(read_cache(&conn, &artist_key(&artist)).and_then(|i| i.picture).map(|b| data_url(&b)))

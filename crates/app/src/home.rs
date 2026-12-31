@@ -117,13 +117,13 @@ pub fn genre_track_ids(state: State<'_, AppState>, name: String, lang: Option<St
 }
 
 /// Counts one listen (the UI calls it after 20 seconds of a song).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn log_play(state: State<'_, AppState>, track_id: i64) -> Result<(), String> {
     let conn = state.conn.lock().map_err(err)?;
     mixes::log_play(&conn, track_id).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_fixes(state: State<'_, AppState>) -> Result<Vec<FixDto>, String> {
     let conn = state.conn.lock().map_err(err)?;
     Ok(fixes::list(&conn, 30000)
@@ -146,13 +146,13 @@ pub fn list_fixes(state: State<'_, AppState>) -> Result<Vec<FixDto>, String> {
 }
 
 /// status: "applied" (approve) or "rejected" (use the original).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn fix_set(state: State<'_, AppState>, track_id: i64, field: String, status: String) -> Result<(), String> {
     let conn = state.conn.lock().map_err(err)?;
     fixes::set_status(&conn, track_id, &field, &status).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn fix_apply_all(state: State<'_, AppState>) -> Result<usize, String> {
     let conn = state.conn.lock().map_err(err)?;
     fixes::apply_all_pending(&conn).map_err(err)

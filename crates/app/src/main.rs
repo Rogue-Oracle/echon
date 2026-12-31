@@ -213,7 +213,7 @@ fn data_url(bytes: &[u8]) -> String {
 
 // ---------- library ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_tracks(state: State<'_, AppState>, query: Option<String>) -> Result<Vec<TrackDto>, String> {
     let conn = state.conn.lock().map_err(err)?;
     let q = query.unwrap_or_default();
@@ -226,7 +226,7 @@ fn list_tracks(state: State<'_, AppState>, query: Option<String>) -> Result<Vec<
     Ok(rows.iter().map(|r| track_dto(r, None)).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_albums(state: State<'_, AppState>) -> Result<Vec<AlbumDto>, String> {
     let conn = state.conn.lock().map_err(err)?;
     let rows = library::albums(&conn).map_err(err)?;
@@ -236,7 +236,7 @@ fn list_albums(state: State<'_, AppState>) -> Result<Vec<AlbumDto>, String> {
         .collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn album_tracks(
     state: State<'_, AppState>,
     artist: String,
@@ -270,7 +270,7 @@ fn cancel_art_search(state: State<'_, AppState>) {
 }
 
 /// One line per album: found / not found (with the exact reason) / skipped / already had art.
-#[tauri::command]
+#[tauri::command(async)]
 fn art_report(state: State<'_, AppState>) -> Result<Vec<coverfetch::ArtRow>, String> {
     let conn = state.conn.lock().map_err(err)?;
     coverfetch::report(&conn).map_err(err)
@@ -324,7 +324,7 @@ async fn set_album_art(
 
 /// All track ids in browsing order (artist -> album -> track), optionally filtered
 /// by a search. The UI pages through them with `get_tracks`.
-#[tauri::command]
+#[tauri::command(async)]
 fn list_track_ids(state: State<'_, AppState>, query: Option<String>) -> Result<Vec<i64>, String> {
     let conn = state.conn.lock().map_err(err)?;
     library::ids(&conn, &query.unwrap_or_default()).map_err(err)
@@ -390,7 +390,7 @@ fn songs_page_facets(state: State<'_, AppState>) -> Result<SongsFacetsDto, Strin
 }
 
 /// Rows for ids, same order; null where the track no longer exists.
-#[tauri::command]
+#[tauri::command(async)]
 fn get_tracks(state: State<'_, AppState>, ids: Vec<i64>) -> Result<Vec<Option<TrackDto>>, String> {
     let conn = state.conn.lock().map_err(err)?;
     let rows = library::by_ids(&conn, &ids).map_err(err)?;
@@ -398,7 +398,7 @@ fn get_tracks(state: State<'_, AppState>, ids: Vec<i64>) -> Result<Vec<Option<Tr
 }
 
 /// Albums for the file-explorer style library, sorted by artist then year.
-#[tauri::command]
+#[tauri::command(async)]
 fn list_album_entries(state: State<'_, AppState>) -> Result<Vec<AlbumEntryDto>, String> {
     let conn = state.conn.lock().map_err(err)?;
     let rows = library::merged_album_entries(&conn).map_err(err)?;
@@ -416,7 +416,7 @@ fn list_album_entries(state: State<'_, AppState>) -> Result<Vec<AlbumEntryDto>, 
         .collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn album_entry_tracks(
     state: State<'_, AppState>,
     dir: String,
@@ -495,7 +495,7 @@ fn make_thumb(path: &str, fallback: Option<PathBuf>, cache: &Path, size: u32) ->
     Some(data_url(&bytes))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_artists(state: State<'_, AppState>) -> Result<Vec<ArtistDto>, String> {
     let conn = state.conn.lock().map_err(err)?;
     let rows = library::artists(&conn).map_err(err)?;
@@ -505,14 +505,14 @@ fn list_artists(state: State<'_, AppState>) -> Result<Vec<ArtistDto>, String> {
         .collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn artist_tracks(state: State<'_, AppState>, artist: String) -> Result<Vec<TrackDto>, String> {
     let conn = state.conn.lock().map_err(err)?;
     let rows = library::artist_tracks(&conn, &artist).map_err(err)?;
     Ok(rows.iter().map(|r| track_dto(r, None)).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn cover(state: State<'_, AppState>, track_id: i64) -> Result<Option<String>, String> {
     let (path, fallback) = {
         let conn = state.conn.lock().map_err(err)?;
@@ -527,7 +527,7 @@ fn cover(state: State<'_, AppState>, track_id: i64) -> Result<Option<String>, St
     Ok(bytes.map(|b| data_url(&b)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_folders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let conn = state.conn.lock().map_err(err)?;
     library::folders(&conn).map_err(err)
@@ -547,7 +547,7 @@ async fn add_folder(state: State<'_, AppState>) -> Result<Option<String>, String
     Ok(Some(dir))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_folder(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let conn = state.conn.lock().map_err(err)?;
     library::remove_folder(&conn, &path).map_err(err)
@@ -559,7 +559,7 @@ struct Problems {
     errors: Vec<(String, String)>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn library_problems(state: State<'_, AppState>) -> Result<Problems, String> {
     let conn = state.conn.lock().map_err(err)?;
     Ok(Problems {
@@ -568,13 +568,13 @@ fn library_problems(state: State<'_, AppState>) -> Result<Problems, String> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn forget_missing(state: State<'_, AppState>) -> Result<usize, String> {
     let conn = state.conn.lock().map_err(err)?;
     library::forget_missing(&conn).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rescan(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if state.scanning.swap(true, Ordering::SeqCst) {
         return Ok(());
@@ -631,39 +631,39 @@ fn rescan(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
 
 // ---------- playlists ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_playlists(state: State<'_, AppState>) -> Result<Vec<PlaylistDto>, String> {
     let conn = state.conn.lock().map_err(err)?;
     let rows = playlists::list(&conn).map_err(err)?;
     Ok(rows.into_iter().map(|p| PlaylistDto { id: p.id, name: p.name, count: p.count }).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_playlist(state: State<'_, AppState>, name: String) -> Result<i64, String> {
     let conn = state.conn.lock().map_err(err)?;
     playlists::create(&conn, &name).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rename_playlist(state: State<'_, AppState>, id: i64, name: String) -> Result<(), String> {
     let conn = state.conn.lock().map_err(err)?;
     playlists::rename(&conn, id, &name).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_playlist(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let conn = state.conn.lock().map_err(err)?;
     playlists::delete(&conn, id).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn playlist_tracks(state: State<'_, AppState>, id: i64) -> Result<Vec<TrackDto>, String> {
     let conn = state.conn.lock().map_err(err)?;
     let rows = playlists::tracks(&conn, id).map_err(err)?;
     Ok(rows.iter().map(|(entry, r)| track_dto(r, Some(*entry))).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn add_to_playlist(
     state: State<'_, AppState>,
     playlist_id: i64,
@@ -673,7 +673,7 @@ fn add_to_playlist(
     playlists::add_tracks(&conn, playlist_id, &track_ids).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_from_playlist(state: State<'_, AppState>, entry_id: i64) -> Result<(), String> {
     let conn = state.conn.lock().map_err(err)?;
     playlists::remove_entry(&conn, entry_id).map_err(err)
@@ -707,7 +707,41 @@ fn build_queue(
     Ok((items, start))
 }
 
-#[tauri::command]
+/// Puts last run's queue back, paused. Returns the uids kept: songs now missing are left out.
+#[tauri::command(async)]
+fn restore_queue(
+    state: State<'_, AppState>,
+    mut entries: Vec<QueueEntry>,
+    index: usize,
+    mut ms: u64,
+) -> Result<Vec<u64>, String> {
+    let current = entries.get(index).map(|e| e.uid);
+    let mut at = index;
+    {
+        let conn = state.conn.lock().map_err(err)?;
+        let mut i = 0;
+        let mut kept = Vec::with_capacity(entries.len());
+        for e in entries.drain(..) {
+            if library::is_present(&conn, e.track_id).map_err(err)? {
+                kept.push(e);
+            } else if i < index {
+                at = at.saturating_sub(1);
+            }
+            i += 1;
+        }
+        entries = kept;
+    }
+    at = at.min(entries.len().saturating_sub(1));
+    if entries.get(at).map(|e| e.uid) != current {
+        ms = 0; // the current song is gone: start the next one from the beginning
+    }
+    let uids = entries.iter().map(|e| e.uid).collect();
+    let (items, start) = build_queue(&state, &entries, at)?;
+    state.player.load(items, start, ms);
+    Ok(uids)
+}
+
+#[tauri::command(async)]
 fn play(state: State<'_, AppState>, entries: Vec<QueueEntry>, index: usize) -> Result<(), String> {
     let (items, start) = build_queue(&state, &entries, index)?;
     state.player.play(items, start);
@@ -715,7 +749,7 @@ fn play(state: State<'_, AppState>, entries: Vec<QueueEntry>, index: usize) -> R
 }
 
 /// Add one song to the playing queue (after `after_uid`). The sound is not interrupted.
-#[tauri::command]
+#[tauri::command(async)]
 fn queue_insert(
     state: State<'_, AppState>,
     after_uid: Option<u64>,
@@ -992,6 +1026,7 @@ fn main() {
             set_lock_volume,
             set_buffer_ms,
             queue_insert,
+            restore_queue,
             queue_remove,
             queue_order,
             set_repeat,

@@ -213,14 +213,14 @@ pub fn dupes_list(state: State<'_, AppState>) -> Result<Vec<Vec<CopyDto>>, Strin
 }
 
 /// "Keep both": `keep` shows this extra copy in mixes again; false hides it.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn dupes_keep(state: State<'_, AppState>, track_id: i64, keep: bool) -> Result<(), String> {
     let conn = state.conn.lock().map_err(err)?;
     dupes::keep(&conn, track_id, keep).map_err(err)
 }
 
 /// "Use this one": this copy becomes the one used for its song.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn dupes_pin(state: State<'_, AppState>, track_id: i64) -> Result<(), String> {
     let conn = state.conn.lock().map_err(err)?;
     dupes::pin(&conn, track_id).map_err(err)
@@ -343,7 +343,7 @@ pub async fn compact_storage(state: State<'_, AppState>) -> Result<CompactDto, S
 // ---------- small switches and languages ----------
 
 /// A setting kept with the library (see `settings` table); "" when it was never set.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_setting(state: State<'_, AppState>, key: String) -> Result<String, String> {
     let conn = state.conn.lock().map_err(err)?;
     Ok(conn
@@ -351,7 +351,7 @@ pub fn get_setting(state: State<'_, AppState>, key: String) -> Result<String, St
         .unwrap_or_default())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
     let conn = state.conn.lock().map_err(err)?;
     conn.execute(
@@ -363,7 +363,7 @@ pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Re
 }
 
 /// The language of an artist (English, Malayalam, Hindi, Tamil or Other) and whether it was set by hand.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn artist_language(state: State<'_, AppState>, artist: String) -> Result<(String, bool), String> {
     let conn = state.conn.lock().map_err(err)?;
     let manual: bool = conn

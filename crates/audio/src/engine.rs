@@ -51,6 +51,7 @@ impl Default for Settings {
 
 enum Cmd {
     Play(Vec<QueueItem>, usize),
+    Load(Vec<QueueItem>, usize, u64),
     /// Queue edits that never interrupt the sound.
     QueueInsert { after_uid: Option<u64>, item: QueueItem },
     QueueRemove(u64),
@@ -100,6 +101,10 @@ impl Player {
         self.send(Cmd::Play(queue, index));
     }
     /// Insert a song after the entry `after_uid` (None = at the front). Playback is not interrupted.
+    /// Puts a queue back without playing it: Play starts at `index`, `ms` into the song.
+    pub fn load(&self, queue: Vec<QueueItem>, index: usize, ms: u64) {
+        self.send(Cmd::Load(queue, index, ms));
+    }
     pub fn queue_insert(&self, after_uid: Option<u64>, item: QueueItem) {
         self.send(Cmd::QueueInsert { after_uid, item });
     }
@@ -207,6 +212,8 @@ struct Engine {
     queue: Arc<Mutex<Vec<QueueItem>>>,
     /// uid of the song that is audible now
     cur_uid: u64,
+    /// Set while a restored queue waits for Play.
+    resume_ms: Option<u64>,
     cur_item: Option<QueueItem>,
     announced: Option<u64>,
     cur_boundary: Option<Boundary>,
@@ -253,6 +260,7 @@ impl Engine {
             signal,
             queue: Arc::new(Mutex::new(Vec::new())),
             cur_uid: 0,
+            resume_ms: None,
             cur_item: None,
             announced: None,
             cur_boundary: None,
@@ -284,7 +292,18 @@ impl Engine {
 
     fn handle(&mut self, cmd: Cmd) {
         let result: Result<()> = match cmd {
+            Cmd::Load(q, i, ms) => {
+                if !q.is_empty() && self.session.is_none() {
+                    let i = i.min(q.len() - 1);
+                    self.cur_uid = q[i].uid;
+                    *self.queue.lock().unwrap() = q;
+                    // nothing is opened until Play is pressed (exclusive mode would take the device)
+                    self.resume_ms = Some(ms);
+                }
+                Ok(())
+            }
             Cmd::Play(q, i) => {
+                self.resume_ms = None;
                 if q.is_empty() {
                     Ok(())
                 } else {
@@ -340,6 +359,8 @@ impl Engine {
                 self.set_paused(true);
                 Ok(())
             }
+            Cmd::Resume if self.resume_ms.is_some() => self.resume(),
+            Cmd::Toggle if self.resume_ms.is_some() => self.resume(),
             Cmd::Resume => {
                 self.set_paused(false);
                 Ok(())
@@ -351,6 +372,20 @@ impl Engine {
             }
             Cmd::Stop => {
                 self.stop();
+                Ok(())
+            }
+            Cmd::Next | Cmd::Prev if self.resume_ms.is_some() => {
+                let n = self.queue_len();
+                let cur = self.cur_index();
+                let i = if matches!(cmd, Cmd::Next) { (cur + 1).min(n.saturating_sub(1)) } else { cur.saturating_sub(1) };
+                if let Some(it) = self.queue.lock().unwrap().get(i) {
+                    self.cur_uid = it.uid;
+                }
+                self.resume_ms = Some(0);
+                self.resume()
+            }
+            Cmd::Seek(ms) if self.resume_ms.is_some() => {
+                self.resume_ms = Some(ms);
                 Ok(())
             }
             Cmd::Next => {
@@ -448,6 +483,17 @@ impl Engine {
         }
     }
 
+    /// Starts the queue restored from the last run.
+    fn resume(&mut self) -> Result<()> {
+        let ms = self.resume_ms.take().unwrap_or(0);
+        self.paused = false;
+        self.announced = None;
+        let index = self.cur_index();
+        self.start_at(index, ms)?;
+        self.set_paused(false);
+        Ok(())
+    }
+
     fn queue_len(&self) -> usize {
         self.queue.lock().unwrap().len()
     }
@@ -537,6 +583,7 @@ impl Engine {
     }
 
     fn stop(&mut self) {
+        self.resume_ms = None;
         self.stop_feeder();
         self.session = None;
         self.cur_boundary = None;

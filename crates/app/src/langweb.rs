@@ -349,7 +349,7 @@ pub fn stop_lang_web() -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lang_web_status(state: State<'_, AppState>) -> Result<WebStatus, String> {
     let conn = state.conn.lock().map_err(err)?;
     Ok(status_with(Some(&conn)))
